@@ -86,6 +86,10 @@ func runDemo(args []string) error {
 		{"Health-check filter", "health-filter", ""},
 		{"Tail sampling beside a filter", "tail-and-filter", ""},
 		{"Span that was never in the capture", "absent-span", "ffffffffffffffff"},
+		{"Span that matches a route and is exported", "route-export", ""},
+		{"Span that matches no route", "route-unmatched", ""},
+		{"Unmatched span with default_pipelines", "route-default", ""},
+		{"Routed span dropped by a destination filter", "route-dest-filter", ""},
 	}
 	for _, c := range cases {
 		fmt.Printf("== %s ==\n", c.title)
