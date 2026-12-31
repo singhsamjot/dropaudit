@@ -88,6 +88,9 @@ func refuseUnsupportedRoutes(cfg map[string]any, pipelines map[string]any) error
 		if action != "" && !strings.EqualFold(action, "move") && !strings.EqualFold(action, "copy") {
 			return fmt.Errorf("routing action %s is not covered in this version", action)
 		}
+		if err := refuseRequestMetadataRoute(row); err != nil {
+			return err
+		}
 		dests := stringList(row["pipelines"])
 		if len(dests) == 0 {
 			return fmt.Errorf("routing table[%d] names no pipelines", i)
@@ -102,6 +105,31 @@ func refuseUnsupportedRoutes(cfg map[string]any, pipelines map[string]any) error
 		}
 	}
 	return nil
+}
+
+func refuseRequestMetadataRoute(row map[string]any) error {
+	if context, _ := row["context"].(string); strings.EqualFold(strings.TrimSpace(context), "request") {
+		return errRequestMetadataRoute()
+	}
+	if readsRequestMetadata(routeText(row, "condition")) || readsRequestMetadata(routeText(row, "statement")) {
+		return errRequestMetadataRoute()
+	}
+	return nil
+}
+
+func routeText(row map[string]any, key string) string {
+	text, _ := row[key].(string)
+	return text
+}
+
+func readsRequestMetadata(text string) bool {
+	return strings.Contains(text, "otelcol.client.metadata") ||
+		strings.Contains(text, "otelcol.grpc.metadata") ||
+		strings.Contains(text, "request[")
+}
+
+func errRequestMetadataRoute() error {
+	return fmt.Errorf("a route that depends on request metadata is refused unless this replay carries that metadata; a capture does not contain HTTP or gRPC headers")
 }
 
 func routingPipelines(pipelines map[string]any, traces []string, connectorID string) (string, []DestPipeline, error) {

@@ -220,6 +220,111 @@ service:
 	}
 }
 
+func TestAcceptsSpanAttributeStatementRoute(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "collector.yaml")
+	body := `
+connectors:
+  routing:
+    default_pipelines: [traces/other]
+    table:
+      - statement: route() where span.attributes["http.route"] == "/health"
+        pipelines: [traces/health]
+service:
+  pipelines:
+    traces/in:
+      receivers: [otlp]
+      exporters: [routing]
+    traces/health:
+      receivers: [routing]
+      exporters: [debug]
+    traces/other:
+      receivers: [routing]
+      exporters: [debug]
+`
+	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	pipe, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pipe.Routing == nil || pipe.Routing.Connector != "routing" {
+		t.Fatalf("routing = %+v", pipe.Routing)
+	}
+}
+
+func TestRejectsRequestMetadataRoutes(t *testing.T) {
+	cases := []struct {
+		name string
+		row  string
+	}{
+		{
+			name: "client-metadata",
+			row: `      - condition: otelcol.client.metadata["x-tenant"][0] == "acme"
+        pipelines: [traces/acme]`,
+		},
+		{
+			name: "grpc-metadata",
+			row: `      - condition: otelcol.grpc.metadata["x-tenant"][0] == "acme"
+        pipelines: [traces/acme]`,
+		},
+		{
+			name: "statement-client-metadata",
+			row: `      - statement: route() where otelcol.client.metadata["x-tenant"][0] == "acme"
+        pipelines: [traces/acme]`,
+		},
+		{
+			name: "request-index",
+			row: `      - condition: request["X-Tenant"] == "acme"
+        pipelines: [traces/acme]`,
+		},
+		{
+			name: "request-context",
+			row: `      - context: request
+        condition: request["X-Tenant"] == "acme"
+        pipelines: [traces/acme]`,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "collector.yaml")
+			body := `
+connectors:
+  routing:
+    default_pipelines: [traces/other]
+    table:
+` + tc.row + `
+service:
+  pipelines:
+    traces/in:
+      receivers: [otlp]
+      exporters: [routing]
+    traces/acme:
+      receivers: [routing]
+      exporters: [debug]
+    traces/other:
+      receivers: [routing]
+      exporters: [debug]
+`
+			if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			_, err := Load(path)
+			if err == nil {
+				t.Fatal("expected request-metadata route to be refused")
+			}
+			if !strings.Contains(err.Error(), "request metadata") {
+				t.Fatalf("error = %v", err)
+			}
+			if strings.Contains(err.Error(), "traces/other") || strings.Contains(err.Error(), "traces/acme") {
+				t.Fatalf("refusal named a destination: %v", err)
+			}
+		})
+	}
+}
+
 func TestRejectsUnsupportedRoutingShapes(t *testing.T) {
 	cases := []struct {
 		name string
