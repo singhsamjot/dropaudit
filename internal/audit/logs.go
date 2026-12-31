@@ -8,11 +8,12 @@ import (
 )
 
 type conditionHit struct {
-	Component string
-	Condition string
-	SpanID    string
-	TraceID   string
-	Match     bool
+	Component   string
+	Condition   string
+	SpanID      string
+	TraceID     string
+	LogIdentity string
+	Match       bool
 }
 
 type routeHit struct {
@@ -48,7 +49,9 @@ func scanLogs(logs string) logScan {
 			continue
 		}
 		var row map[string]any
-		if err := json.Unmarshal([]byte(line), &row); err != nil {
+		dec := json.NewDecoder(strings.NewReader(line))
+		dec.UseNumber()
+		if err := dec.Decode(&row); err != nil {
 			continue
 		}
 		msg, _ := row["msg"].(string)
@@ -75,6 +78,7 @@ func scanLogs(logs string) logScan {
 					hit.SpanID, _ = capture.NormalizeID(stringField(span, "span_id"))
 					hit.TraceID, _ = capture.NormalizeID(stringField(span, "trace_id"))
 				}
+				hit.LogIdentity = capture.IdentityFromDebug(ctx)
 			}
 			scan.Conditions = append(scan.Conditions, hit)
 		}
@@ -191,6 +195,21 @@ func matchingCondition(scan logScan, component, traceID, spanID string) string {
 			continue
 		}
 		if hit.SpanID == spanID && (hit.TraceID == "" || hit.TraceID == traceID) {
+			return hit.Condition
+		}
+	}
+	return ""
+}
+
+func matchingLogCondition(scan logScan, component, identity string) string {
+	if identity == "" {
+		return ""
+	}
+	for _, hit := range scan.Conditions {
+		if hit.Component != component || !hit.Match {
+			continue
+		}
+		if hit.LogIdentity == identity {
 			return hit.Condition
 		}
 	}

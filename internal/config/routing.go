@@ -59,6 +59,7 @@ func loadRouting(root map[string]any, pipelines map[string]any, traces []string,
 	}
 	return &Pipeline{
 		Name:       input,
+		Signal:     SignalTraces,
 		Processors: routing.InputProcessors,
 		Raw:        root,
 		Routing:    routing,

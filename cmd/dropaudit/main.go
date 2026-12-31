@@ -31,9 +31,9 @@ func run(args []string) error {
 	collectorPath := fs.String("collector", "", "path to otelcol-contrib "+pin.CollectorVersion)
 	jsonOut := fs.Bool("json", false, "write the report as JSON")
 	var spanIDs stringList
-	fs.Var(&spanIDs, "span-id", "span id to explain; may be repeated")
+	fs.Var(&spanIDs, "span-id", "span id to explain; may be repeated; traces only")
 	fs.Usage = func() {
-		fmt.Fprintf(fs.Output(), "dropaudit --config collector.yaml --capture traces.json [--span-id ID]\n")
+		fmt.Fprintf(fs.Output(), "dropaudit --config collector.yaml --capture capture.json [--span-id ID]\n")
 		fmt.Fprintf(fs.Output(), "dropaudit demo\n\n")
 		fs.PrintDefaults()
 	}
@@ -94,6 +94,9 @@ func runDemo(args []string) error {
 		{"Copy route with a destination filter", "route-copy-dest-filter", ""},
 		{"Route that names two traces pipelines", "route-two-pipelines", ""},
 		{"Copy route drop beside another destination export", "route-copy-drop", ""},
+		{"Logs filter drops the health log", "logs-health-filter", ""},
+		{"Two identical health logs cannot be told apart", "logs-identical-health", ""},
+		{"Same health body with distinct span ids", "logs-distinct-span-ids", ""},
 	}
 	for _, c := range cases {
 		fmt.Printf("== %s ==\n", c.title)
@@ -135,6 +138,9 @@ func writeReport(report *audit.Report, asJSON bool) error {
 		enc.SetIndent("", "  ")
 		return enc.Encode(report)
 	}
+	if reportLogs(report) {
+		return writeLogReport(report)
+	}
 	for _, span := range report.Spans {
 		switch span.Result {
 		case audit.ResultExported:
@@ -161,6 +167,48 @@ func writeReport(report *audit.Report, asJSON bool) error {
 			}
 			fmt.Println()
 		}
+	}
+	return nil
+}
+
+func reportLogs(report *audit.Report) bool {
+	if report == nil {
+		return false
+	}
+	return report.Logs != nil
+}
+
+func writeLogReport(report *audit.Report) error {
+	for _, record := range report.Logs {
+		fmt.Printf("log  %s", record.Body)
+		if record.TimeUnixNano != "" {
+			fmt.Printf("  time=%s", record.TimeUnixNano)
+		}
+		if record.SpanID != "" {
+			fmt.Printf("  span=%s", record.SpanID)
+		}
+		switch record.Result {
+		case audit.ResultExported:
+			fmt.Printf("  exported")
+		case audit.ResultPartial:
+			fmt.Printf("  partial")
+		case audit.ResultDropped:
+			fmt.Printf("  dropped")
+			writeDropFields(record.Processor, record.Cause, record.Condition, record.Policy, record.Detail)
+			if record.Indistinguishable && record.Condition != "" {
+				fmt.Printf("  these log records cannot be told apart")
+			}
+			fmt.Println()
+			continue
+		default:
+			fmt.Printf("  %s", record.Result)
+		}
+		if record.Detail != "" && record.Result != audit.ResultDropped {
+			fmt.Printf("  %s", record.Detail)
+		} else if record.Indistinguishable {
+			fmt.Printf("  these log records cannot be told apart")
+		}
+		fmt.Println()
 	}
 	return nil
 }

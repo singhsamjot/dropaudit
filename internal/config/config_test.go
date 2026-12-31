@@ -325,6 +325,162 @@ service:
 	}
 }
 
+func TestAcceptsOneLogsPipeline(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "collector.yaml")
+	body := `
+receivers:
+  otlp:
+    protocols:
+      http:
+processors:
+  filter/health:
+    error_mode: ignore
+    logs:
+      log_record:
+        - 'attributes["http.route"] == "/health"'
+exporters:
+  debug:
+service:
+  pipelines:
+    logs:
+      receivers: [otlp]
+      processors: [filter/health]
+      exporters: [debug]
+`
+	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	pipe, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !pipe.IsLogs() || len(pipe.Processors) != 1 {
+		t.Fatalf("pipeline = %+v", pipe)
+	}
+	out, err := pipe.Replay(1, "127.0.0.1:4318", "/tmp/out.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(out)
+	if !strings.Contains(text, "logs:") {
+		t.Fatalf("replay missing logs pipeline:\n%s", text)
+	}
+	if strings.Contains(text, "backend") {
+		t.Fatalf("replay kept a backend exporter:\n%s", text)
+	}
+}
+
+func TestRejectsUnsupportedLogShapes(t *testing.T) {
+	cases := []struct {
+		name string
+		body string
+		want string
+	}{
+		{
+			name: "second-logs",
+			body: `
+service:
+  pipelines:
+    logs:
+      receivers: [otlp]
+      exporters: [debug]
+    logs/other:
+      receivers: [otlp]
+      exporters: [debug]
+`,
+			want: "one logs pipeline",
+		},
+		{
+			name: "logs-routing",
+			body: `
+connectors:
+  routing:
+    table:
+      - condition: log.attributes["region"] == "east"
+        pipelines: [logs/east]
+service:
+  pipelines:
+    logs/in:
+      receivers: [otlp]
+      exporters: [routing]
+    logs/east:
+      receivers: [routing]
+      exporters: [debug]
+`,
+			want: "logs routing",
+		},
+		{
+			name: "mixed",
+			body: `
+service:
+  pipelines:
+    traces:
+      receivers: [otlp]
+      exporters: [debug]
+    logs:
+      receivers: [otlp]
+      exporters: [debug]
+`,
+			want: "not both",
+		},
+		{
+			name: "metrics",
+			body: `
+service:
+  pipelines:
+    metrics:
+      receivers: [otlp]
+      exporters: [debug]
+`,
+			want: "metrics",
+		},
+		{
+			name: "fan-out",
+			body: `
+service:
+  pipelines:
+    logs:
+      receivers: [otlp]
+      exporters: [debug, file]
+`,
+			want: "fan-out",
+		},
+		{
+			name: "other-connector",
+			body: `
+connectors:
+  forward:
+service:
+  pipelines:
+    logs:
+      receivers: [otlp]
+      exporters: [forward]
+    logs/out:
+      receivers: [forward]
+      exporters: [debug]
+`,
+			want: "connectors",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "collector.yaml")
+			if err := os.WriteFile(path, []byte(tc.body), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			_, err := Load(path)
+			if err == nil {
+				t.Fatal("expected config to be refused")
+			}
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("error = %v, want %q", err, tc.want)
+			}
+		})
+	}
+}
+
 func TestRejectsUnsupportedRoutingShapes(t *testing.T) {
 	cases := []struct {
 		name string

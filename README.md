@@ -1,10 +1,10 @@
 # dropaudit
 
-**Replay an OpenTelemetry capture through a pinned Collector and name which processor dropped each missing span.**
+**Replay an OpenTelemetry capture through a pinned Collector and name which processor dropped each missing span or log record.**
 
-A trace can be complete in the application and missing in the backend because a Collector dropped it. Internal metrics count drops per processor. They do not say which span disappeared, or which filter condition matched.
+A trace or log can be complete in the application and missing in the backend because a Collector dropped it. Internal metrics count drops per processor. They do not say which span or log record disappeared, or which filter condition matched.
 
-dropaudit takes a Collector config and an OTLP JSON capture, runs `otelcol-contrib` 0.167.0, and reports each span in the capture as exported, dropped, or partial when one routed destination exported the span and another dropped it. It does not reimplement OTTL, tail sampling, or the memory limiter.
+dropaudit takes a Collector config and an OTLP JSON capture, runs `otelcol-contrib` 0.167.0, and reports each span in a traces capture as exported, dropped, or partial when one routed destination exported the span and another dropped it. It also reports each log record in a logs capture as exported or dropped. It does not reimplement OTTL, tail sampling, or the memory limiter.
 
 ## See it on your machine
 
@@ -16,7 +16,7 @@ export DROPAUDIT_COLLECTOR="$PWD/.cache/otelcol-contrib"
 go run ./cmd/dropaudit demo
 ```
 
-The demo runs eleven local fixtures:
+The demo runs eleven traces fixtures and three logs fixtures:
 
 - a health-check span dropped by a filter, and a sibling span that is exported
 - a tail-sampling drop, kept separate from a filter drop
@@ -29,6 +29,9 @@ The demo runs eleven local fixtures:
 - the same copy table with `filter/health` on `traces/prod`, where one destination can drop a span that another destination still exports
 - a route that names two traces pipelines
 - a copy route that sends a span to a destination that drops it while another destination still exports it
+- a health-check log dropped by a filter, with `cart ok` and `payment failed` exported
+- two identical health logs, both dropped, which cannot be told apart
+- the same health body with distinct span ids, so those two log records can be told apart
 
 `fixtures/otelcol-contrib-version.txt` records `otelcol-contrib --version` for the release these fixtures were checked against.
 
@@ -37,18 +40,19 @@ The demo runs eleven local fixtures:
 ```bash
 go run ./cmd/dropaudit --config collector.yaml --capture traces.json
 go run ./cmd/dropaudit --config collector.yaml --capture traces.json --span-id ffffffffffffffff
+go run ./cmd/dropaudit --config collector.yaml --capture logs.json
 ```
 
-For each span in the capture, the result is exported, dropped, or partial when one destination exported the span and another dropped it. If a destination dropped it, the result names the processor.
+For each span in a traces capture, the result is exported, dropped, or partial when one destination exported the span and another dropped it. If a destination dropped it, the result names the processor. For each log record in a logs capture, the result is exported or dropped. A log record has no span-id equivalent. When two records produce the same identity, the result says they cannot be told apart.
 
-- A filter condition is named only when the Collector's own debug evaluation identifies that condition for that span.
+- A filter condition is named only when the Collector's own debug evaluation identifies that condition for that span or log record.
 - A tail-sampling decision names the policy only when the processor reports one. Collector Contrib 0.167.0 records a policy name on sampled spans when `processor.tailsamplingprocessor.recordpolicy` is enabled. It does not report a policy name for a dropped trace, so that policy stays unnamed.
 - A probabilistic decision is reported as a decision. It is not a rule that will fire the same way next time.
 - A memory-limiter or queue refusal is reported as pressure, not as a matching rule.
 - When the cause cannot be named, the result says unknown.
 - A span id that is not in the capture is reported as not in the capture.
 
-The audit keeps the traces processors from the config. It replaces receivers with a local OTLP HTTP receiver and exporters with a file exporter, so the replay does not contact a backend. It raises the Collector log level to read the Collector's own evaluation. This version audits one traces pipeline, or one traces routing connector and the traces pipelines that connector names. That audit covers span routes, resource routes, and `action: copy` on that connector. A route that depends on `otelcol.client.metadata`, `otelcol.grpc.metadata`, or the deprecated `request` context is refused unless this replay carries that metadata. A capture does not contain HTTP or gRPC headers.
+The audit keeps the traces or logs processors from the config. It replaces receivers with a local OTLP HTTP receiver and exporters with a file exporter, so the replay does not contact a backend. A traces capture is posted to `/v1/traces`. A logs capture is posted to `/v1/logs`. It raises the Collector log level to read the Collector's own evaluation. This version audits one traces pipeline, or one traces routing connector and the traces pipelines that connector names, or one logs pipeline. That traces audit covers span routes, resource routes, and `action: copy` on that connector. A route that depends on `otelcol.client.metadata`, `otelcol.grpc.metadata`, or the deprecated `request` context is refused unless this replay carries that metadata. A capture does not contain HTTP or gRPC headers. A capture whose signal does not match the pipeline is refused.
 
 For each span, the result names every destination pipeline that exported it. If a destination received the span and then dropped it, the result names that processor when prefix replay can name it, even when another destination exported the same span. One export is not the whole answer. A span dropped on the destination pipeline names that processor when prefix replay can name it. A span that matches no route is reported from what this pinned Collector exported. A route condition is named only when the Collector identifies it.
 
@@ -69,14 +73,15 @@ Operators already find a disappearance by raising the log level, adding a debug 
 
 [contrib issue #44479](https://github.com/open-telemetry/opentelemetry-collector-contrib/issues/44479) already asked for a per-span filter audit and was closed as inactive on 26 Jun 2026, without the feature. A closed feature request is not an empty field.
 
-dropaudit still answers one capture, one span, from a real Collector run. It does not replace that diff.
+dropaudit still answers one capture, one span or one log record, from a real Collector run. It does not replace that diff.
 
 ## Limits of this version
 
 - It is not the first Collector debugger, the first replay tool, or a replacement for Signal Studio, otelsight, the debug exporter, or the Collector's own metrics.
 - It does not explain a span the SDK never exported, a span dropped before the Collector, or a span the backend lost.
 - A capture plus a config does not diagnose a live cluster. Sampling, batching, and memory pressure depend on timing the capture may not contain.
-- This version covers traces, one pinned Collector Contrib release, one traces pipeline, and one traces routing connector, including `action: copy` on that connector. A route that depends on request metadata is refused unless this replay carries that metadata; a capture does not contain HTTP or gRPC headers. Other connectors, logs, metrics, a second routing connector, fan-out from the input pipeline, and exporters that fail after acceptance are not covered; those results stay unknown or are refused.
+- This version covers traces and one logs pipeline, one pinned Collector Contrib release, one traces pipeline, and one traces routing connector, including `action: copy` on that connector. A route that depends on request metadata is refused unless this replay carries that metadata; a capture does not contain HTTP or gRPC headers. Two identical log records cannot be told apart. A capture whose signal does not match the pipeline is refused. Metrics, logs routing, other connectors, a second routing connector, fan-out from the input pipeline, and exporters that fail after acceptance are not covered; those results stay unknown or are refused.
+- A log record has no span-id equivalent. Distinct `time_unix_nano` or `span_id` values can make records distinguishable when the capture and this Collector carry those fields. The command does not invent an id.
 - A span exported by one destination can still be dropped by another. One export is not the whole answer.
 - A span that matched no route is reported from this replay. The command does not invent a route condition the Collector did not identify.
 - A probabilistic sampling drop is a decision from this replay. It is not a stable property of that span.

@@ -24,15 +24,21 @@ type Routing struct {
 	DefaultPipelines []string
 }
 
-// Pipeline is the traces pipeline dropaudit will replay.
+const (
+	SignalTraces = "traces"
+	SignalLogs   = "logs"
+)
+
+// Pipeline is the traces or logs pipeline dropaudit will replay.
 type Pipeline struct {
 	Name       string
+	Signal     string
 	Processors []string
 	Raw        map[string]any
 	Routing    *Routing
 }
 
-// Load reads a Collector config and returns the traces pipeline to replay.
+// Load reads a Collector config and returns the traces or logs pipeline to replay.
 func Load(path string) (*Pipeline, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
@@ -53,18 +59,37 @@ func Load(path string) (*Pipeline, error) {
 	if pipelines == nil {
 		return nil, fmt.Errorf("collector config has no pipelines")
 	}
-	var traces []string
+	var traces, logs, metrics, other []string
 	for name := range pipelines {
-		if isTracesPipeline(name) {
+		switch {
+		case isTracesPipeline(name):
 			traces = append(traces, name)
+		case isLogsPipeline(name):
+			logs = append(logs, name)
+		case isMetricsPipeline(name):
+			metrics = append(metrics, name)
+		default:
+			other = append(other, name)
 		}
 	}
-	if len(traces) == 0 {
-		return nil, fmt.Errorf("collector config has no traces pipeline")
+	if len(metrics) > 0 {
+		return nil, fmt.Errorf("metrics are not covered in this version")
+	}
+	if len(other) > 0 {
+		return nil, fmt.Errorf("pipeline %s is not covered in this version", strings.Join(other, ", "))
+	}
+	if len(traces) > 0 && len(logs) > 0 {
+		return nil, fmt.Errorf("this version audits one traces pipeline or one logs pipeline, not both")
 	}
 	connectors, hasConnectors := root["connectors"].(map[string]any)
 	if root["connectors"] != nil && !hasConnectors {
 		return nil, fmt.Errorf("connectors are not covered in this version")
+	}
+	if len(logs) > 0 {
+		return loadLogs(root, pipelines, logs, connectors, hasConnectors)
+	}
+	if len(traces) == 0 {
+		return nil, fmt.Errorf("collector config has no traces pipeline")
 	}
 	if hasConnectors && len(connectors) > 0 {
 		return loadRouting(root, pipelines, traces, connectors)
@@ -81,11 +106,69 @@ func Load(path string) (*Pipeline, error) {
 	if listed := stringList(pipe["connectors"]); len(listed) > 0 {
 		return nil, fmt.Errorf("connectors are not covered in this version")
 	}
-	return &Pipeline{Name: name, Processors: processors, Raw: root}, nil
+	if exporters := stringList(pipe["exporters"]); len(exporters) > 1 {
+		return nil, fmt.Errorf("fan-out from the input pipeline is not covered in this version")
+	}
+	return &Pipeline{Name: name, Signal: SignalTraces, Processors: processors, Raw: root}, nil
+}
+
+func loadLogs(root map[string]any, pipelines map[string]any, logs []string, connectors map[string]any, hasConnectors bool) (*Pipeline, error) {
+	if hasConnectors && len(connectors) > 0 {
+		if len(connectors) > 1 {
+			return nil, fmt.Errorf("this version accepts one traces routing connector; found %d connectors", len(connectors))
+		}
+		for id := range connectors {
+			if componentType(id) == "routing" {
+				return nil, fmt.Errorf("logs routing is not covered in this version")
+			}
+		}
+		return nil, fmt.Errorf("connectors are not covered in this version")
+	}
+	if len(logs) > 1 {
+		return nil, fmt.Errorf("this version audits one logs pipeline; found %s", strings.Join(logs, ", "))
+	}
+	name := logs[0]
+	pipe, _ := pipelines[name].(map[string]any)
+	if pipe == nil {
+		return nil, fmt.Errorf("logs pipeline %s is empty", name)
+	}
+	if listed := stringList(pipe["connectors"]); len(listed) > 0 {
+		return nil, fmt.Errorf("connectors are not covered in this version")
+	}
+	exporters := stringList(pipe["exporters"])
+	if len(exporters) > 1 {
+		return nil, fmt.Errorf("fan-out from the input pipeline is not covered in this version")
+	}
+	if containsConnector(exporters) || containsConnector(stringList(pipe["receivers"])) {
+		return nil, fmt.Errorf("logs routing is not covered in this version")
+	}
+	return &Pipeline{Name: name, Signal: SignalLogs, Processors: stringList(pipe["processors"]), Raw: root}, nil
+}
+
+func containsConnector(ids []string) bool {
+	for _, id := range ids {
+		if componentType(id) == "routing" || strings.Contains(id, "connector") {
+			return true
+		}
+	}
+	return false
 }
 
 func isTracesPipeline(name string) bool {
 	return name == "traces" || strings.HasPrefix(name, "traces/")
+}
+
+func isLogsPipeline(name string) bool {
+	return name == "logs" || strings.HasPrefix(name, "logs/")
+}
+
+func isMetricsPipeline(name string) bool {
+	return name == "metrics" || strings.HasPrefix(name, "metrics/")
+}
+
+// IsLogs reports whether this pipeline audits logs.
+func (p *Pipeline) IsLogs() bool {
+	return p != nil && p.Signal == SignalLogs
 }
 
 // AllProcessors returns every traces processor this pipeline will replay.
@@ -175,8 +258,12 @@ func (p *Pipeline) Replay(processorCount int, httpEndpoint, exportPath string) (
 	if service == nil {
 		service = map[string]any{}
 	}
+	pipelineName := "traces"
+	if p.IsLogs() {
+		pipelineName = "logs"
+	}
 	service["pipelines"] = map[string]any{
-		"traces": map[string]any{
+		pipelineName: map[string]any{
 			"receivers":  []any{"otlp"},
 			"processors": toAny(ids),
 			"exporters":  []any{"file"},
