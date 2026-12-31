@@ -1,0 +1,6 @@
+/dropaudit
+/bin/
+/dist/
+*.test
+.cache/
+.cache-otelcol-contrib

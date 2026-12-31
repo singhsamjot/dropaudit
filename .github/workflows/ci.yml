@@ -1,0 +1,36 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.22"
+      - name: Fetch the pinned Collector
+        run: scripts/fetch-collector.sh "$PWD/.cache/otelcol-contrib"
+      - name: Record the Collector version beside the fixtures
+        run: |
+          .cache/otelcol-contrib --version | tee /tmp/otelcol-version.txt
+          diff -u fixtures/otelcol-contrib-version.txt <(.cache/otelcol-contrib --version)
+      - name: Test
+        env:
+          DROPAUDIT_COLLECTOR: ${{ github.workspace }}/.cache/otelcol-contrib
+          DROPAUDIT_REQUIRE_COLLECTOR: "1"
+        run: go test ./...
+      - name: Build
+        run: go build -o dropaudit ./cmd/dropaudit
+      - name: Demo
+        env:
+          DROPAUDIT_COLLECTOR: ${{ github.workspace }}/.cache/otelcol-contrib
+        run: ./dropaudit demo

@@ -1,0 +1,261 @@
+package collector
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/singhsamjot/dropaudit/internal/capture"
+	"github.com/singhsamjot/dropaudit/internal/config"
+	"github.com/singhsamjot/dropaudit/internal/pin"
+)
+
+// Binary is a pinned Collector Contrib executable.
+type Binary struct {
+	Path    string
+	Version string
+}
+
+// Resolve finds the Collector binary and checks the pinned version.
+func Resolve(explicit string) (*Binary, error) {
+	path := explicit
+	if path == "" {
+		path = os.Getenv("DROPAUDIT_COLLECTOR")
+	}
+	if path == "" {
+		found, err := exec.LookPath(pin.CollectorModule)
+		if err != nil {
+			return nil, fmt.Errorf("otelcol-contrib %s is required; set --collector or DROPAUDIT_COLLECTOR", pin.CollectorVersion)
+		}
+		path = found
+	}
+	cmd := exec.Command(path, "--version")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return nil, fmt.Errorf("%s --version: %w\n%s", path, err, out)
+	}
+	version := strings.TrimSpace(string(out))
+	if !strings.Contains(version, pin.CollectorVersion) {
+		return nil, fmt.Errorf("pinned Collector is %s %s; %s reported:\n%s", pin.CollectorModule, pin.CollectorVersion, path, version)
+	}
+	return &Binary{Path: path, Version: version}, nil
+}
+
+// Result is one Collector replay.
+type Result struct {
+	Exported   map[string]capture.Span
+	Logs       string
+	HTTPStatus []int
+	HTTPBody   []string
+	Refused    bool
+}
+
+// Replay starts the Collector, posts the capture, and reads the file exporter.
+func Replay(ctx context.Context, bin *Binary, pipe *config.Pipeline, processorCount int, docs [][]byte) (*Result, error) {
+	dir, err := os.MkdirTemp("", "dropaudit-")
+	if err != nil {
+		return nil, err
+	}
+	defer os.RemoveAll(dir)
+
+	port, err := freePort()
+	if err != nil {
+		return nil, err
+	}
+	endpoint := fmt.Sprintf("127.0.0.1:%d", port)
+	exportPath := filepath.Join(dir, "export.json")
+	cfgPath := filepath.Join(dir, "config.yaml")
+	cfg, err := pipe.Replay(processorCount, endpoint, exportPath)
+	if err != nil {
+		return nil, err
+	}
+	if err := os.WriteFile(cfgPath, cfg, 0o644); err != nil {
+		return nil, err
+	}
+
+	logPath := filepath.Join(dir, "collector.log")
+	logFile, err := os.Create(logPath)
+	if err != nil {
+		return nil, err
+	}
+	cmd := exec.CommandContext(ctx, bin.Path, "--config", cfgPath)
+	cmd.Stdout = logFile
+	cmd.Stderr = logFile
+	if err := cmd.Start(); err != nil {
+		logFile.Close()
+		return nil, err
+	}
+	waited := false
+	defer func() {
+		if !waited {
+			_ = cmd.Process.Kill()
+			_, _ = cmd.Process.Wait()
+		}
+		_ = logFile.Close()
+	}()
+
+	if err := waitReady(ctx, endpoint, logPath, cmd); err != nil {
+		logs, _ := os.ReadFile(logPath)
+		return nil, fmt.Errorf("collector did not start: %w\n%s", err, logs)
+	}
+	if settle := memorySettle(pipe, processorCount); settle > 0 {
+		timer := time.NewTimer(settle)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, ctx.Err()
+		case <-timer.C:
+		}
+	}
+
+	result := &Result{Exported: map[string]capture.Span{}}
+	client := &http.Client{Timeout: 15 * time.Second}
+	url := "http://" + endpoint + "/v1/traces"
+	for _, doc := range docs {
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(doc))
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := client.Do(req)
+		if err != nil {
+			return nil, fmt.Errorf("post capture: %w", err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		result.HTTPStatus = append(result.HTTPStatus, resp.StatusCode)
+		result.HTTPBody = append(result.HTTPBody, string(body))
+		if resp.StatusCode == http.StatusServiceUnavailable || resp.StatusCode == http.StatusTooManyRequests {
+			result.Refused = true
+		}
+	}
+
+	wait := pipe.DecisionWait()
+	if processorCount == 0 || !prefixHasTailSampling(pipe, processorCount) {
+		wait = 400 * time.Millisecond
+	}
+	timer := time.NewTimer(wait)
+	select {
+	case <-ctx.Done():
+		timer.Stop()
+		return nil, ctx.Err()
+	case <-timer.C:
+	}
+
+	_ = cmd.Process.Signal(os.Interrupt)
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	select {
+	case <-done:
+		waited = true
+	case <-time.After(5 * time.Second):
+		_ = cmd.Process.Kill()
+		<-done
+		waited = true
+	}
+	_ = logFile.Close()
+
+	logs, _ := os.ReadFile(logPath)
+	result.Logs = string(logs)
+	if raw, err := os.ReadFile(exportPath); err == nil && len(bytes.TrimSpace(raw)) > 0 {
+		spans, err := spansFromExport(raw)
+		if err != nil {
+			return nil, err
+		}
+		for _, span := range spans {
+			result.Exported[span.TraceID+"/"+span.SpanID] = span
+		}
+	}
+	return result, nil
+}
+
+func memorySettle(pipe *config.Pipeline, n int) time.Duration {
+	var wait time.Duration
+	processors, _ := pipe.Raw["processors"].(map[string]any)
+	for _, id := range pipe.Processors[:n] {
+		if config.ComponentType(id) != "memory_limiter" {
+			continue
+		}
+		interval := 200 * time.Millisecond
+		if cfg, _ := processors[id].(map[string]any); cfg != nil {
+			if parsed, ok := parseCheckInterval(cfg["check_interval"]); ok {
+				interval = parsed
+			}
+		}
+		if interval*2 > wait {
+			wait = interval * 2
+		}
+	}
+	return wait
+}
+
+func parseCheckInterval(v any) (time.Duration, bool) {
+	switch t := v.(type) {
+	case string:
+		d, err := time.ParseDuration(t)
+		return d, err == nil
+	default:
+		return 0, false
+	}
+}
+
+func prefixHasTailSampling(pipe *config.Pipeline, n int) bool {
+	for _, id := range pipe.Processors[:n] {
+		if config.ComponentType(id) == "tail_sampling" {
+			return true
+		}
+	}
+	return false
+}
+
+func spansFromExport(raw []byte) ([]capture.Span, error) {
+	dir, err := os.MkdirTemp("", "dropaudit-export-")
+	if err != nil {
+		return nil, err
+	}
+	defer os.RemoveAll(dir)
+	path := filepath.Join(dir, "export.json")
+	if err := os.WriteFile(path, raw, 0o644); err != nil {
+		return nil, err
+	}
+	_, spans, err := capture.Load(path)
+	return spans, err
+}
+
+func freePort() (int, error) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return 0, err
+	}
+	defer ln.Close()
+	return ln.Addr().(*net.TCPAddr).Port, nil
+}
+
+func waitReady(ctx context.Context, endpoint, logPath string, cmd *exec.Cmd) error {
+	deadline := time.Now().Add(15 * time.Second)
+	for time.Now().Before(deadline) {
+		if cmd.ProcessState != nil && cmd.ProcessState.Exited() {
+			return fmt.Errorf("collector exited during startup")
+		}
+		conn, err := net.DialTimeout("tcp", endpoint, 200*time.Millisecond)
+		if err == nil {
+			conn.Close()
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+	logs, _ := os.ReadFile(logPath)
+	return fmt.Errorf("timed out waiting for %s\n%s", endpoint, logs)
+}

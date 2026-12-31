@@ -1,0 +1,191 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"github.com/singhsamjot/dropaudit/internal/audit"
+	"github.com/singhsamjot/dropaudit/internal/collector"
+	"github.com/singhsamjot/dropaudit/internal/pin"
+)
+
+func main() {
+	if err := run(os.Args[1:]); err != nil {
+		fmt.Fprintf(os.Stderr, "dropaudit: %v\n", err)
+		os.Exit(1)
+	}
+}
+
+func run(args []string) error {
+	if len(args) > 0 && args[0] == "demo" {
+		return runDemo(args[1:])
+	}
+	fs := flag.NewFlagSet("dropaudit", flag.ContinueOnError)
+	configPath := fs.String("config", "", "Collector config")
+	capturePath := fs.String("capture", "", "OTLP JSON capture")
+	collectorPath := fs.String("collector", "", "path to otelcol-contrib "+pin.CollectorVersion)
+	jsonOut := fs.Bool("json", false, "write the report as JSON")
+	var spanIDs stringList
+	fs.Var(&spanIDs, "span-id", "span id to explain; may be repeated")
+	fs.Usage = func() {
+		fmt.Fprintf(fs.Output(), "dropaudit --config collector.yaml --capture traces.json [--span-id ID]\n")
+		fmt.Fprintf(fs.Output(), "dropaudit demo\n\n")
+		fs.PrintDefaults()
+	}
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *configPath == "" || *capturePath == "" {
+		fs.Usage()
+		return fmt.Errorf("--config and --capture are required")
+	}
+	bin, err := collector.Resolve(*collectorPath)
+	if err != nil {
+		return err
+	}
+	report, err := audit.Run(context.Background(), audit.Options{
+		ConfigPath:  *configPath,
+		CapturePath: *capturePath,
+		SpanIDs:     spanIDs,
+		Collector:   bin,
+	})
+	if err != nil {
+		return err
+	}
+	return writeReport(report, *jsonOut)
+}
+
+func runDemo(args []string) error {
+	fs := flag.NewFlagSet("dropaudit demo", flag.ContinueOnError)
+	collectorPath := fs.String("collector", "", "path to otelcol-contrib "+pin.CollectorVersion)
+	root := fs.String("fixtures", "", "fixtures directory")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	bin, err := collector.Resolve(*collectorPath)
+	if err != nil {
+		return err
+	}
+	dir := *root
+	if dir == "" {
+		dir = findFixtures()
+	}
+	fmt.Printf("Collector: %s\n", firstLine(bin.Version))
+	fmt.Printf("Pinned release: %s %s\n\n", pin.CollectorModule, pin.CollectorVersion)
+
+	cases := []struct {
+		title  string
+		dir    string
+		spanID string
+	}{
+		{"Health-check filter", "health-filter", ""},
+		{"Tail sampling beside a filter", "tail-and-filter", ""},
+		{"Span that was never in the capture", "absent-span", "ffffffffffffffff"},
+	}
+	for _, c := range cases {
+		fmt.Printf("== %s ==\n", c.title)
+		opt := audit.Options{
+			ConfigPath:  filepath.Join(dir, c.dir, "collector.yaml"),
+			CapturePath: filepath.Join(dir, c.dir, "capture.json"),
+			Collector:   bin,
+		}
+		if c.spanID != "" {
+			opt.SpanIDs = []string{c.spanID}
+			// Also show the spans that are in the capture.
+			report, err := audit.Run(context.Background(), audit.Options{
+				ConfigPath:  opt.ConfigPath,
+				CapturePath: opt.CapturePath,
+				Collector:   bin,
+			})
+			if err != nil {
+				return err
+			}
+			if err := writeReport(report, false); err != nil {
+				return err
+			}
+		}
+		report, err := audit.Run(context.Background(), opt)
+		if err != nil {
+			return err
+		}
+		if err := writeReport(report, false); err != nil {
+			return err
+		}
+		fmt.Println()
+	}
+	return nil
+}
+
+func writeReport(report *audit.Report, asJSON bool) error {
+	if asJSON {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		return enc.Encode(report)
+	}
+	for _, span := range report.Spans {
+		switch span.Result {
+		case audit.ResultExported:
+			fmt.Printf("span %s  %s  exported\n", span.SpanID, span.Name)
+		case audit.ResultNotInCapture:
+			fmt.Printf("span %s  not in capture  %s\n", span.SpanID, span.Detail)
+		case audit.ResultDropped:
+			fmt.Printf("span %s  %s  dropped", span.SpanID, span.Name)
+			if span.Processor != "" {
+				fmt.Printf("  processor=%s", span.Processor)
+			}
+			if span.Cause != "" {
+				fmt.Printf("  cause=%s", span.Cause)
+			}
+			if span.Condition != "" {
+				fmt.Printf("  condition=%s", span.Condition)
+			}
+			if span.Policy != "" {
+				fmt.Printf("  policy=%s", span.Policy)
+			}
+			if span.Condition == "" && span.Policy == "" && span.Detail != "" {
+				fmt.Printf("  %s", span.Detail)
+			}
+			fmt.Println()
+		default:
+			fmt.Printf("span %s  %s\n", span.SpanID, span.Result)
+		}
+	}
+	return nil
+}
+
+func findFixtures() string {
+	candidates := []string{"fixtures"}
+	if exe, err := os.Executable(); err == nil {
+		candidates = append(candidates, filepath.Join(filepath.Dir(exe), "fixtures"))
+	}
+	if wd, err := os.Getwd(); err == nil {
+		candidates = append(candidates, filepath.Join(wd, "fixtures"))
+	}
+	for _, dir := range candidates {
+		if st, err := os.Stat(filepath.Join(dir, "health-filter", "collector.yaml")); err == nil && !st.IsDir() {
+			return dir
+		}
+	}
+	return "fixtures"
+}
+
+func firstLine(s string) string {
+	s = strings.TrimSpace(s)
+	if i := strings.IndexByte(s, '\n'); i >= 0 {
+		return s[:i]
+	}
+	return s
+}
+
+type stringList []string
+
+func (s *stringList) String() string { return strings.Join(*s, ",") }
+func (s *stringList) Set(v string) error {
+	*s = append(*s, v)
+	return nil
+}
