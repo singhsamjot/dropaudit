@@ -1,0 +1,31 @@
+receivers:
+  otlp:
+    protocols:
+      http:
+        endpoint: 127.0.0.1:4318
+
+connectors:
+  routing:
+    default_pipelines: [traces/other]
+    table:
+      - condition: span.attributes["http.route"] == "/health"
+        pipelines: [traces/a, traces/b]
+
+exporters:
+  debug:
+    verbosity: basic
+
+service:
+  pipelines:
+    traces/in:
+      receivers: [otlp]
+      exporters: [routing]
+    traces/a:
+      receivers: [routing]
+      exporters: [debug]
+    traces/b:
+      receivers: [routing]
+      exporters: [debug]
+    traces/other:
+      receivers: [routing]
+      exporters: [debug]

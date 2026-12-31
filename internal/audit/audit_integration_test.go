@@ -228,6 +228,117 @@ func TestDestinationFilterIsNamedInsteadOfTheRouter(t *testing.T) {
 	}
 }
 
+func TestCopyRouteNamesEveryExportingDestination(t *testing.T) {
+	report := runFixture(t, "route-copy", nil)
+	got := bySpan(report)
+	assertDestinations(t, got["1111111111111111"], ResultExported, map[string]string{
+		"traces/other": ResultExported,
+		"traces/prod":  ResultExported,
+	})
+	assertDestinations(t, got["2222222222222222"], ResultExported, map[string]string{
+		"traces/high-latency": ResultExported,
+		"traces/prod":         ResultExported,
+	})
+	assertDestinations(t, got["3333333333333333"], ResultExported, map[string]string{
+		"traces/other": ResultExported,
+	})
+	assertDestinations(t, got["4444444444444444"], ResultExported, map[string]string{
+		"traces/high-latency": ResultExported,
+	})
+}
+
+func TestCopyRouteDestinationDropIsNamedBesideTheOtherExport(t *testing.T) {
+	report := runFixture(t, "route-copy-dest-filter", nil)
+	got := bySpan(report)
+	health := got["1111111111111111"]
+	if health.Result != ResultPartial {
+		t.Fatalf("prod health span = %+v", health)
+	}
+	prod := destByName(health, "traces/prod")
+	if prod.Result != ResultDropped || prod.Processor != "filter/health" {
+		t.Fatalf("prod destination = %+v", prod)
+	}
+	if prod.Condition != `attributes["http.route"] == "/health"` {
+		t.Fatalf("prod filter condition = %q", prod.Condition)
+	}
+	other := destByName(health, "traces/other")
+	if other.Result != ResultExported {
+		t.Fatalf("other destination = %+v", other)
+	}
+	cart := got["2222222222222222"]
+	assertDestinations(t, cart, ResultExported, map[string]string{
+		"traces/other": ResultExported,
+		"traces/prod":  ResultExported,
+	})
+}
+
+func TestRouteNamingTwoPipelinesFollowsThePinnedCollector(t *testing.T) {
+	bin := requireCollector(t)
+	root := filepath.Join("..", "..", "fixtures", "route-two-pipelines")
+	pipe, err := config.Load(filepath.Join(root, "collector.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	docs, spans, err := capture.Load(filepath.Join(root, "capture.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	payloads := make([][]byte, len(docs))
+	for i, doc := range docs {
+		payloads[i] = doc
+	}
+	full, err := collector.ReplayRouting(context.Background(), bin, pipe, collector.RoutingPlan{
+		InputCount: len(pipe.Routing.InputProcessors),
+		DestCount:  pipe.Routing.FullDestCounts(),
+	}, payloads)
+	if err != nil {
+		t.Fatal(err)
+	}
+	report := runFixture(t, "route-two-pipelines", nil)
+	got := bySpan(report)
+	for _, span := range spans {
+		result := got[span.SpanID]
+		want := map[string]string{}
+		key := span.TraceID + "/" + span.SpanID
+		for _, dest := range pipe.Routing.Destinations {
+			if _, ok := full.ExportedByPipeline[dest.Name][key]; ok {
+				want[dest.Name] = ResultExported
+			}
+		}
+		if len(want) == 0 {
+			if result.Result != ResultDropped {
+				t.Fatalf("span %s was omitted by the pinned Collector and reported as %+v", span.SpanID, result)
+			}
+			continue
+		}
+		assertDestinations(t, result, ResultExported, want)
+	}
+}
+
+func TestCopyDropIsNamedEvenWhenAnotherDestinationExports(t *testing.T) {
+	report := runFixture(t, "route-copy-drop", nil)
+	got := bySpan(report)
+	health := got["1111111111111111"]
+	if health.Result != ResultPartial {
+		t.Fatalf("copied health span = %+v", health)
+	}
+	drop := destByName(health, "traces/drop")
+	if drop.Result != ResultDropped || drop.Processor != "filter/health" {
+		t.Fatalf("drop destination = %+v", drop)
+	}
+	if drop.Condition != `attributes["http.route"] == "/health"` {
+		t.Fatalf("drop filter condition = %q", drop.Condition)
+	}
+	keep := destByName(health, "traces/keep")
+	if keep.Result != ResultExported {
+		t.Fatalf("keep destination = %+v", keep)
+	}
+	cart := got["2222222222222222"]
+	assertDestinations(t, cart, ResultExported, map[string]string{
+		"traces/keep": ResultExported,
+	})
+}
+
 func TestAbsentSpanIsNotBlamedOnTheCollector(t *testing.T) {
 	report := runFixture(t, "absent-span", []string{"ffffffffffffffff"})
 	if len(report.Spans) != 1 {
@@ -276,4 +387,28 @@ func bySpan(report *Report) map[string]SpanResult {
 		out[span.SpanID] = span
 	}
 	return out
+}
+
+func destByName(span SpanResult, name string) DestResult {
+	for _, dest := range span.Destinations {
+		if dest.Pipeline == name {
+			return dest
+		}
+	}
+	return DestResult{}
+}
+
+func assertDestinations(t *testing.T, span SpanResult, result string, want map[string]string) {
+	t.Helper()
+	if span.Result != result {
+		t.Fatalf("span %s result = %+v, want %s", span.SpanID, span, result)
+	}
+	if len(span.Destinations) != len(want) {
+		t.Fatalf("span %s destinations = %+v, want %v", span.SpanID, span.Destinations, want)
+	}
+	for _, dest := range span.Destinations {
+		if want[dest.Pipeline] != dest.Result {
+			t.Fatalf("span %s destination %s = %+v, want %s", span.SpanID, dest.Pipeline, dest, want[dest.Pipeline])
+		}
+	}
 }

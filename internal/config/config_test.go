@@ -164,30 +164,67 @@ service:
 	}
 }
 
-func TestRejectsRoutingCopyAndForeignDestinations(t *testing.T) {
-	cases := []struct {
-		name string
-		body string
-	}{
-		{
-			name: "copy",
-			body: `
+func TestAcceptsRoutingCopyAndSeveralPipelines(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "collector.yaml")
+	body := `
+receivers:
+  otlp:
+    protocols:
+      http:
 connectors:
   routing:
+    default_pipelines: [traces/other, traces/archive]
     table:
-      - condition: span.attributes["http.route"] == "/health"
+      - condition: resource.attributes["env"] == "prod"
         action: copy
-        pipelines: [traces/health]
+        pipelines: [traces/prod]
+      - condition: span.attributes["http.duration_ms"] > 1000
+        pipelines: [traces/high-latency, traces/archive]
+processors:
+exporters:
+  debug:
 service:
   pipelines:
     traces/in:
       receivers: [otlp]
       exporters: [routing]
-    traces/health:
+    traces/prod:
       receivers: [routing]
       exporters: [debug]
-`,
-		},
+    traces/high-latency:
+      receivers: [routing]
+      exporters: [debug]
+    traces/other:
+      receivers: [routing]
+      exporters: [debug]
+    traces/archive:
+      receivers: [routing]
+      exporters: [debug]
+`
+	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	pipe, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pipe.Routing == nil || pipe.Routing.Connector != "routing" {
+		t.Fatalf("routing = %+v", pipe.Routing)
+	}
+	if len(pipe.Routing.DefaultPipelines) != 2 {
+		t.Fatalf("default_pipelines = %v", pipe.Routing.DefaultPipelines)
+	}
+	if len(pipe.Routing.Destinations) != 4 {
+		t.Fatalf("destinations = %+v", pipe.Routing.Destinations)
+	}
+}
+
+func TestRejectsUnsupportedRoutingShapes(t *testing.T) {
+	cases := []struct {
+		name string
+		body string
+	}{
 		{
 			name: "second-routing",
 			body: `
