@@ -53,6 +53,7 @@ func Resolve(explicit string) (*Binary, error) {
 type Result struct {
 	Exported           map[string]capture.Span
 	ExportedByPipeline map[string]map[string]capture.Span
+	ExportedLogs       []capture.LogRecord
 	Logs               string
 	HTTPStatus         []int
 	HTTPBody           []string
@@ -167,7 +168,11 @@ func runCollector(ctx context.Context, bin *Binary, pipe *config.Pipeline, proce
 
 	result := &Result{Exported: map[string]capture.Span{}}
 	client := &http.Client{Timeout: 15 * time.Second}
-	url := "http://" + endpoint + "/v1/traces"
+	path := "/v1/traces"
+	if pipe.IsLogs() {
+		path = "/v1/logs"
+	}
+	url := "http://" + endpoint + path
 	for _, doc := range docs {
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(doc))
 		if err != nil {
@@ -218,14 +223,22 @@ func runCollector(ctx context.Context, bin *Binary, pipe *config.Pipeline, proce
 	for pipeline, exportPath := range exportPaths {
 		exported := map[string]capture.Span{}
 		if raw, err := os.ReadFile(exportPath); err == nil && len(bytes.TrimSpace(raw)) > 0 {
-			spans, err := spansFromExport(raw)
-			if err != nil {
-				return nil, err
-			}
-			for _, span := range spans {
-				key := span.TraceID + "/" + span.SpanID
-				exported[key] = span
-				result.Exported[key] = span
+			if pipe.IsLogs() {
+				records, err := capture.LogsInExport(raw)
+				if err != nil {
+					return nil, err
+				}
+				result.ExportedLogs = append(result.ExportedLogs, records...)
+			} else {
+				spans, err := spansFromExport(raw)
+				if err != nil {
+					return nil, err
+				}
+				for _, span := range spans {
+					key := span.TraceID + "/" + span.SpanID
+					exported[key] = span
+					result.Exported[key] = span
+				}
 			}
 		}
 		result.ExportedByPipeline[pipeline] = exported

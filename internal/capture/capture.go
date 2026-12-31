@@ -47,9 +47,61 @@ func Load(path string) ([]json.RawMessage, []Span, error) {
 	return docs, spans, nil
 }
 
+// Capture is one OTLP JSON file, including the signals it actually contains.
+type Capture struct {
+	Docs       []json.RawMessage
+	Spans      []Span
+	Logs       []LogRecord
+	HasTraces  bool
+	HasLogs    bool
+	HasMetrics bool
+}
+
+// LoadCapture reads a capture and records which OTLP signals are present.
+func LoadCapture(path string) (*Capture, error) {
+	docs, spans, err := Load(path)
+	if err != nil {
+		return nil, err
+	}
+	out := &Capture{Docs: docs, Spans: spans}
+	for i, doc := range docs {
+		signal, err := documentSignals(doc)
+		if err != nil {
+			return nil, fmt.Errorf("capture document %d: %w", i+1, err)
+		}
+		out.HasTraces = out.HasTraces || signal.traces
+		out.HasLogs = out.HasLogs || signal.logs
+		out.HasMetrics = out.HasMetrics || signal.metrics
+		found, err := logsIn(doc)
+		if err != nil {
+			return nil, fmt.Errorf("capture document %d: %w", i+1, err)
+		}
+		out.Logs = append(out.Logs, found...)
+	}
+	return out, nil
+}
+
 // SpansInExport reads spans from one OTLP JSON traces document.
 func SpansInExport(doc []byte) ([]Span, error) {
 	return spansIn(doc)
+}
+
+// LogsInExport reads every log record from one or more OTLP JSON logs documents.
+// Duplicate records are kept. A log record has no span-id equivalent.
+func LogsInExport(raw []byte) ([]LogRecord, error) {
+	docs, err := splitDocuments(raw)
+	if err != nil {
+		return nil, err
+	}
+	var out []LogRecord
+	for i, doc := range docs {
+		found, err := logsIn(doc)
+		if err != nil {
+			return nil, fmt.Errorf("export document %d: %w", i+1, err)
+		}
+		out = append(out, found...)
+	}
+	return out, nil
 }
 
 func splitDocuments(raw []byte) ([]json.RawMessage, error) {

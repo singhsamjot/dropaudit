@@ -1,0 +1,23 @@
+receivers:
+  otlp:
+    protocols:
+      http:
+        endpoint: 127.0.0.1:4318
+
+processors:
+  filter/health:
+    error_mode: ignore
+    logs:
+      log_record:
+        - 'attributes["http.route"] == "/health"'
+
+exporters:
+  debug:
+    verbosity: basic
+
+service:
+  pipelines:
+    logs:
+      receivers: [otlp]
+      processors: [filter/health]
+      exporters: [debug]

@@ -2,6 +2,7 @@ package audit
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"strings"
 
@@ -48,10 +49,41 @@ type SpanResult struct {
 	Destinations []DestResult `json:"destinations,omitempty"`
 }
 
+// LogResult is the audit answer for one log record.
+type LogResult struct {
+	Body              string `json:"body,omitempty"`
+	TimeUnixNano      string `json:"timeUnixNano,omitempty"`
+	TraceID           string `json:"traceId,omitempty"`
+	SpanID            string `json:"spanId,omitempty"`
+	Result            string `json:"result"`
+	Processor         string `json:"processor,omitempty"`
+	Cause             string `json:"cause,omitempty"`
+	Condition         string `json:"condition,omitempty"`
+	Policy            string `json:"policy,omitempty"`
+	Detail            string `json:"detail,omitempty"`
+	Indistinguishable bool   `json:"indistinguishable,omitempty"`
+}
+
 // Report is the full command output.
 type Report struct {
 	Collector string       `json:"collector"`
 	Spans     []SpanResult `json:"spans"`
+	Logs      []LogResult  `json:"logs,omitempty"`
+	signal    string
+}
+
+// MarshalJSON writes a traces report with spans, or a logs report with logs.
+func (r Report) MarshalJSON() ([]byte, error) {
+	if r.signal == config.SignalLogs {
+		return json.Marshal(struct {
+			Collector string      `json:"collector"`
+			Logs      []LogResult `json:"logs"`
+		}{Collector: r.Collector, Logs: r.Logs})
+	}
+	return json.Marshal(struct {
+		Collector string       `json:"collector"`
+		Spans     []SpanResult `json:"spans"`
+	}{Collector: r.Collector, Spans: r.Spans})
 }
 
 // Options selects the config, capture, and optional span ids to explain.
@@ -68,10 +100,14 @@ func Run(ctx context.Context, opt Options) (*Report, error) {
 	if err != nil {
 		return nil, err
 	}
-	docs, spans, err := capture.Load(opt.CapturePath)
+	got, err := capture.LoadCapture(opt.CapturePath)
 	if err != nil {
 		return nil, err
 	}
+	if err := refuseSignalMismatch(pipe, got); err != nil {
+		return nil, err
+	}
+	docs, spans := got.Docs, got.Spans
 	byID := map[string]capture.Span{}
 	for _, span := range spans {
 		byID[span.SpanID] = span
@@ -80,6 +116,9 @@ func Run(ctx context.Context, opt Options) (*Report, error) {
 	payloads := make([][]byte, len(docs))
 	for i, doc := range docs {
 		payloads[i] = doc
+	}
+	if pipe.IsLogs() {
+		return runLogs(ctx, opt, pipe, payloads, got.Logs)
 	}
 	if pipe.Routing != nil {
 		return runRouting(ctx, opt, pipe, payloads, spans, byID)
@@ -265,6 +304,22 @@ func memoryProcessor(pipe *config.Pipeline) string {
 
 func key(span capture.Span) string {
 	return span.TraceID + "/" + span.SpanID
+}
+
+func refuseSignalMismatch(pipe *config.Pipeline, got *capture.Capture) error {
+	if got.HasMetrics && !got.HasTraces && !got.HasLogs {
+		return fmt.Errorf("a capture whose signal does not match the pipeline is refused")
+	}
+	if pipe.IsLogs() {
+		if got.HasLogs && !got.HasTraces && !got.HasMetrics {
+			return nil
+		}
+		return fmt.Errorf("a capture whose signal does not match the pipeline is refused")
+	}
+	if got.HasLogs || got.HasMetrics {
+		return fmt.Errorf("a capture whose signal does not match the pipeline is refused")
+	}
+	return nil
 }
 
 func runRouting(ctx context.Context, opt Options, pipe *config.Pipeline, payloads [][]byte, spans []capture.Span, byID map[string]capture.Span) (*Report, error) {
