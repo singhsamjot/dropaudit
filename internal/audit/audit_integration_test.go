@@ -6,7 +6,9 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/singhsamjot/dropaudit/internal/capture"
 	"github.com/singhsamjot/dropaudit/internal/collector"
+	"github.com/singhsamjot/dropaudit/internal/config"
 )
 
 func TestHealthFilterDropsOnlyTheHealthSpan(t *testing.T) {
@@ -128,6 +130,101 @@ service:
 		if span.Processor != "memory_limiter" {
 			t.Fatalf("processor = %q", span.Processor)
 		}
+	}
+}
+
+func TestRoutedSpanIsExportedByTheDestinationPipeline(t *testing.T) {
+	report := runFixture(t, "route-export", nil)
+	got := bySpan(report)
+	health := got["1111111111111111"]
+	if health.Result != ResultExported {
+		t.Fatalf("routed span = %+v", health)
+	}
+	cart := got["2222222222222222"]
+	if cart.Result != ResultExported {
+		t.Fatalf("second routed span = %+v", cart)
+	}
+}
+
+func TestUnmatchedSpanFollowsThePinnedCollectorExport(t *testing.T) {
+	bin := requireCollector(t)
+	root := filepath.Join("..", "..", "fixtures", "route-unmatched")
+	pipe, err := config.Load(filepath.Join(root, "collector.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	docs, spans, err := capture.Load(filepath.Join(root, "capture.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	payloads := make([][]byte, len(docs))
+	for i, doc := range docs {
+		payloads[i] = doc
+	}
+	full, err := collector.ReplayRouting(context.Background(), bin, pipe, collector.RoutingPlan{
+		InputCount: len(pipe.Routing.InputProcessors),
+		DestCount:  pipe.Routing.FullDestCounts(),
+	}, payloads)
+	if err != nil {
+		t.Fatal(err)
+	}
+	report := runFixture(t, "route-unmatched", nil)
+	got := bySpan(report)
+	health := got["1111111111111111"]
+	if health.Result != ResultExported {
+		t.Fatalf("matched span = %+v", health)
+	}
+	cart := got["2222222222222222"]
+	var cartKey string
+	for _, span := range spans {
+		if span.SpanID == "2222222222222222" {
+			cartKey = span.TraceID + "/" + span.SpanID
+		}
+	}
+	_, exported := full.Exported[cartKey]
+	if exported {
+		if cart.Result != ResultExported {
+			t.Fatalf("unmatched span was exported by the pinned Collector and reported as %+v", cart)
+		}
+		return
+	}
+	if cart.Result != ResultDropped {
+		t.Fatalf("unmatched span was omitted by the pinned Collector and reported as %+v", cart)
+	}
+	if cart.Processor != "routing" {
+		t.Fatalf("unmatched drop named %q, want the routing connector", cart.Processor)
+	}
+}
+
+func TestUnmatchedSpanWithDefaultPipelinesIsExported(t *testing.T) {
+	report := runFixture(t, "route-default", nil)
+	got := bySpan(report)
+	health := got["1111111111111111"]
+	if health.Result != ResultExported {
+		t.Fatalf("matched span = %+v", health)
+	}
+	cart := got["2222222222222222"]
+	if cart.Result != ResultExported {
+		t.Fatalf("default-pipeline span = %+v", cart)
+	}
+}
+
+func TestDestinationFilterIsNamedInsteadOfTheRouter(t *testing.T) {
+	report := runFixture(t, "route-dest-filter", nil)
+	got := bySpan(report)
+	health := got["1111111111111111"]
+	if health.Result != ResultDropped || health.Processor != "filter/health" {
+		t.Fatalf("destination drop = %+v", health)
+	}
+	if health.Processor == "routing" {
+		t.Fatal("destination filter drop was reported as the router")
+	}
+	if health.Condition != `attributes["http.route"] == "/health"` {
+		t.Fatalf("destination filter condition = %q", health.Condition)
+	}
+	cart := got["2222222222222222"]
+	if cart.Result != ResultExported {
+		t.Fatalf("default-pipeline span = %+v", cart)
 	}
 }
 

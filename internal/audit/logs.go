@@ -15,8 +15,18 @@ type conditionHit struct {
 	Match     bool
 }
 
+type routeHit struct {
+	Component string
+	Statement string
+	Condition string
+	SpanID    string
+	TraceID   string
+	Match     bool
+}
+
 type logScan struct {
 	Conditions     []conditionHit
+	Routes         []routeHit
 	MemoryPressure bool
 	QueuePressure  bool
 	QueueComponent string
@@ -68,6 +78,24 @@ func scanLogs(logs string) logScan {
 			}
 			scan.Conditions = append(scan.Conditions, hit)
 		}
+		if msg == "TransformContext after statement execution" {
+			kind, _ := row["otelcol.component.kind"].(string)
+			if kind == "connector" || configComponentIsRouting(component) {
+				hit := routeHit{
+					Component: component,
+					Statement: stringField(row, "statement"),
+					Match:     boolField(row, "condition matched"),
+				}
+				hit.Condition = routeCondition(hit.Statement)
+				if ctx, ok := row["TransformContext"].(map[string]any); ok {
+					if span, ok := ctx["span"].(map[string]any); ok {
+						hit.SpanID, _ = capture.NormalizeID(stringField(span, "span_id"))
+						hit.TraceID, _ = capture.NormalizeID(stringField(span, "trace_id"))
+					}
+				}
+				scan.Routes = append(scan.Routes, hit)
+			}
+		}
 		if policy := reportedPolicy(row); policy != "" {
 			if traceID := reportedTrace(row); traceID != "" {
 				scan.PolicyByTrace[traceID] = policy
@@ -108,6 +136,51 @@ func reportedTrace(row map[string]any) string {
 				return id
 			}
 		}
+	}
+	return ""
+}
+
+func configComponentIsRouting(id string) bool {
+	if id == "routing" {
+		return true
+	}
+	return len(id) > 8 && id[:8] == "routing/"
+}
+
+func routeCondition(statement string) string {
+	const prefix = "route() where "
+	if strings.HasPrefix(statement, prefix) {
+		return strings.TrimSpace(statement[len(prefix):])
+	}
+	return statement
+}
+
+func matchingRouteCondition(scan logScan, component, traceID, spanID string) string {
+	var matched []string
+	var evaluated []string
+	seenEval := map[string]struct{}{}
+	for _, hit := range scan.Routes {
+		if component != "" && hit.Component != component {
+			continue
+		}
+		if hit.SpanID != spanID || (hit.TraceID != "" && hit.TraceID != traceID) {
+			continue
+		}
+		if hit.Match && hit.Condition != "" {
+			matched = append(matched, hit.Condition)
+		}
+		if hit.Condition != "" {
+			if _, ok := seenEval[hit.Condition]; !ok {
+				seenEval[hit.Condition] = struct{}{}
+				evaluated = append(evaluated, hit.Condition)
+			}
+		}
+	}
+	if len(matched) == 1 {
+		return matched[0]
+	}
+	if len(matched) == 0 && len(evaluated) == 1 {
+		return evaluated[0]
 	}
 	return ""
 }

@@ -9,14 +9,30 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
+// DestPipeline is a traces pipeline that receives spans from the routing connector.
+type DestPipeline struct {
+	Name       string
+	Processors []string
+}
+
+// Routing is the one traces routing shape this version accepts.
+type Routing struct {
+	Connector        string
+	Input            string
+	InputProcessors  []string
+	Destinations     []DestPipeline
+	DefaultPipelines []string
+}
+
 // Pipeline is the traces pipeline dropaudit will replay.
 type Pipeline struct {
 	Name       string
 	Processors []string
 	Raw        map[string]any
+	Routing    *Routing
 }
 
-// Load reads a Collector config and returns the single traces pipeline.
+// Load reads a Collector config and returns the traces pipeline to replay.
 func Load(path string) (*Pipeline, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
@@ -38,17 +54,23 @@ func Load(path string) (*Pipeline, error) {
 		return nil, fmt.Errorf("collector config has no pipelines")
 	}
 	var traces []string
-	for name, value := range pipelines {
-		if name == "traces" || strings.HasPrefix(name, "traces/") {
+	for name := range pipelines {
+		if isTracesPipeline(name) {
 			traces = append(traces, name)
-			_ = value
 		}
 	}
 	if len(traces) == 0 {
 		return nil, fmt.Errorf("collector config has no traces pipeline")
 	}
+	connectors, hasConnectors := root["connectors"].(map[string]any)
+	if root["connectors"] != nil && !hasConnectors {
+		return nil, fmt.Errorf("connectors are not covered in this version")
+	}
+	if hasConnectors && len(connectors) > 0 {
+		return loadRouting(root, pipelines, traces, connectors)
+	}
 	if len(traces) > 1 {
-		return nil, fmt.Errorf("first version audits one traces pipeline; found %s", strings.Join(traces, ", "))
+		return nil, fmt.Errorf("this version audits one traces pipeline, or one traces routing connector; found %s", strings.Join(traces, ", "))
 	}
 	name := traces[0]
 	pipe, _ := pipelines[name].(map[string]any)
@@ -56,20 +78,33 @@ func Load(path string) (*Pipeline, error) {
 		return nil, fmt.Errorf("traces pipeline %s is empty", name)
 	}
 	processors := stringList(pipe["processors"])
-	if connectors := stringList(pipe["connectors"]); len(connectors) > 0 {
-		return nil, fmt.Errorf("connectors are not covered in this version")
-	}
-	if _, ok := root["connectors"]; ok {
+	if listed := stringList(pipe["connectors"]); len(listed) > 0 {
 		return nil, fmt.Errorf("connectors are not covered in this version")
 	}
 	return &Pipeline{Name: name, Processors: processors, Raw: root}, nil
+}
+
+func isTracesPipeline(name string) bool {
+	return name == "traces" || strings.HasPrefix(name, "traces/")
+}
+
+// AllProcessors returns every traces processor this pipeline will replay.
+func (p *Pipeline) AllProcessors() []string {
+	if p.Routing == nil {
+		return append([]string(nil), p.Processors...)
+	}
+	out := append([]string(nil), p.Routing.InputProcessors...)
+	for _, dest := range p.Routing.Destinations {
+		out = append(out, dest.Processors...)
+	}
+	return out
 }
 
 // DecisionWait is how long a replay must stay up after the capture is sent.
 func (p *Pipeline) DecisionWait() time.Duration {
 	wait := 500 * time.Millisecond
 	processors, _ := p.Raw["processors"].(map[string]any)
-	for _, id := range p.Processors {
+	for _, id := range p.AllProcessors() {
 		if componentType(id) != "tail_sampling" {
 			continue
 		}
@@ -89,7 +124,7 @@ func (p *Pipeline) DecisionWait() time.Duration {
 
 // HasTailSampling reports whether the traces pipeline waits for a tail decision.
 func (p *Pipeline) HasTailSampling() bool {
-	for _, id := range p.Processors {
+	for _, id := range p.AllProcessors() {
 		if componentType(id) == "tail_sampling" {
 			return true
 		}
@@ -99,6 +134,9 @@ func (p *Pipeline) HasTailSampling() bool {
 
 // Replay writes a config that keeps the user's processors and replaces receivers and exporters.
 func (p *Pipeline) Replay(processorCount int, httpEndpoint, exportPath string) ([]byte, error) {
+	if p.Routing != nil {
+		return nil, fmt.Errorf("routing configs use ReplayRouting")
+	}
 	if processorCount < 0 || processorCount > len(p.Processors) {
 		return nil, fmt.Errorf("processor count %d is outside the pipeline", processorCount)
 	}

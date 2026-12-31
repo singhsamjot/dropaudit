@@ -16,11 +16,15 @@ export DROPAUDIT_COLLECTOR="$PWD/.cache/otelcol-contrib"
 go run ./cmd/dropaudit demo
 ```
 
-The demo runs three local fixtures:
+The demo runs seven local fixtures:
 
 - a health-check span dropped by a filter, and a sibling span that is exported
 - a tail-sampling drop, kept separate from a filter drop
 - a span that was never in the capture, which is not blamed on the Collector
+- a span that matches a route and is exported by that pipeline
+- a span that matches no route, with no `default_pipelines`, reported from what the pinned Collector exported
+- the same unmatched span with `default_pipelines` set, exported by the default pipeline
+- a span that takes a route and is then dropped by a filter on the destination pipeline, named as that filter
 
 `fixtures/otelcol-contrib-version.txt` records `otelcol-contrib --version` for the release these fixtures were checked against.
 
@@ -40,7 +44,9 @@ For each span in the capture, the result is exported or dropped. If it was dropp
 - When the cause cannot be named, the result says unknown.
 - A span id that is not in the capture is reported as not in the capture.
 
-The audit keeps the traces processors from the config. It replaces receivers with a local OTLP HTTP receiver and exporters with a file exporter, so the replay does not contact a backend. It raises the Collector log level to read the Collector's own evaluation. The first version audits one traces pipeline.
+The audit keeps the traces processors from the config. It replaces receivers with a local OTLP HTTP receiver and exporters with a file exporter, so the replay does not contact a backend. It raises the Collector log level to read the Collector's own evaluation. This version audits one traces pipeline, or one traces routing connector and the traces pipelines that connector names.
+
+A span that appears in any routed export is exported. A span dropped on the destination pipeline names that processor when prefix replay can name it. A span that matches no route is reported from what this pinned Collector exported. A route condition is named only when the Collector identifies it.
 
 ## The idea is not new
 
@@ -55,17 +61,19 @@ Operators already find a disappearance by raising the log level, adding a debug 
 | [Signal Studio](https://github.com/canonical/signal-studio) | Lints Collector YAML, watches live drop rates, and predicts which metrics a filter would keep or drop from a sampled catalog. Its published rules do not attribute a missing trace span to a processor and a condition. |
 | [otel-tail-sampling-test](https://github.com/andy-paine/otel-tail-sampling-test) | Runs the real tail-sampling processor against fixtures and checks sampled or not sampled. It does not explain a filter, a memory limiter, or a pipeline of several processors. |
 | zpages and Collector logs | Show pipeline state and errors. They are not a per-span drop audit. |
+| [otelsight](https://github.com/otelsight/otelsight) | Runs Collector processors and connectors, including the routing connector, and diffs what a config change drops. |
 
 [contrib issue #44479](https://github.com/open-telemetry/opentelemetry-collector-contrib/issues/44479) already asked for a per-span filter audit and was closed as inactive on 26 Jun 2026, without the feature. A closed feature request is not an empty field.
 
-What this command adds is a per-span answer from a real Collector run: this span, this processor, and the reason when the Collector can give one.
+dropaudit still answers one capture, one span, from a real Collector run. It does not replace that diff.
 
 ## Limits of this version
 
-- It is not the first Collector debugger, the first replay tool, or a replacement for Signal Studio, the debug exporter, or the Collector's own metrics.
+- It is not the first Collector debugger, the first replay tool, or a replacement for Signal Studio, otelsight, the debug exporter, or the Collector's own metrics.
 - It does not explain a span the SDK never exported, a span dropped before the Collector, or a span the backend lost.
 - A capture plus a config does not diagnose a live cluster. Sampling, batching, and memory pressure depend on timing the capture may not contain.
-- The first version covers traces, one pinned Collector Contrib release, and one traces pipeline. Connectors, routing, and exporters that fail after acceptance are not covered; those results stay unknown or are refused.
+- This version covers traces, one pinned Collector Contrib release, one traces pipeline, and one traces routing connector. Other connectors, logs, metrics, `action: copy` to several pipelines, and exporters that fail after acceptance are not covered; those results stay unknown or are refused.
+- A span that matched no route is reported from this replay. The command does not invent a route condition the Collector did not identify.
 - A probabilistic sampling drop is a decision from this replay. It is not a stable property of that span.
 - The idea is not new.
 

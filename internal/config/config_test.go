@@ -96,3 +96,149 @@ service:
 		t.Fatal("expected connectors to be rejected")
 	}
 }
+
+func TestAcceptsOneTracesRoutingConnector(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "collector.yaml")
+	body := `
+receivers:
+  otlp:
+    protocols:
+      http:
+connectors:
+  routing:
+    default_pipelines: [traces/other]
+    table:
+      - condition: span.attributes["http.route"] == "/health"
+        pipelines: [traces/health]
+processors:
+  filter/health:
+    error_mode: ignore
+    traces:
+      span:
+        - 'attributes["http.route"] == "/health"'
+exporters:
+  debug:
+service:
+  pipelines:
+    traces/in:
+      receivers: [otlp]
+      exporters: [routing]
+    traces/health:
+      receivers: [routing]
+      processors: [filter/health]
+      exporters: [debug]
+    traces/other:
+      receivers: [routing]
+      exporters: [debug]
+`
+	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	pipe, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pipe.Routing == nil || pipe.Routing.Connector != "routing" {
+		t.Fatalf("routing = %+v", pipe.Routing)
+	}
+	if pipe.Routing.Input != "traces/in" {
+		t.Fatalf("input = %s", pipe.Routing.Input)
+	}
+	if len(pipe.Routing.Destinations) != 2 {
+		t.Fatalf("destinations = %+v", pipe.Routing.Destinations)
+	}
+	out, paths, err := pipe.ReplayRouting(0, pipe.Routing.FullDestCounts(), "127.0.0.1:4318", dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(out)
+	if !strings.Contains(text, "routing") {
+		t.Fatalf("replay dropped the routing connector:\n%s", text)
+	}
+	if strings.Contains(text, "verbosity: basic") || strings.Contains(text, "exporters: [debug]") {
+		t.Fatalf("replay kept the original exporter:\n%s", text)
+	}
+	if paths["traces/health"] == "" || paths["traces/other"] == "" {
+		t.Fatalf("export paths = %v", paths)
+	}
+}
+
+func TestRejectsRoutingCopyAndForeignDestinations(t *testing.T) {
+	cases := []struct {
+		name string
+		body string
+	}{
+		{
+			name: "copy",
+			body: `
+connectors:
+  routing:
+    table:
+      - condition: span.attributes["http.route"] == "/health"
+        action: copy
+        pipelines: [traces/health]
+service:
+  pipelines:
+    traces/in:
+      receivers: [otlp]
+      exporters: [routing]
+    traces/health:
+      receivers: [routing]
+      exporters: [debug]
+`,
+		},
+		{
+			name: "second-routing",
+			body: `
+connectors:
+  routing:
+    table:
+      - condition: span.attributes["http.route"] == "/health"
+        pipelines: [traces/health]
+  routing/again:
+    table:
+      - condition: span.attributes["http.route"] == "/cart"
+        pipelines: [traces/cart]
+service:
+  pipelines:
+    traces/in:
+      receivers: [otlp]
+      exporters: [routing]
+    traces/health:
+      receivers: [routing]
+      exporters: [debug]
+`,
+		},
+		{
+			name: "logs-destination",
+			body: `
+connectors:
+  routing:
+    table:
+      - condition: span.attributes["http.route"] == "/health"
+        pipelines: [logs/health]
+service:
+  pipelines:
+    traces/in:
+      receivers: [otlp]
+      exporters: [routing]
+    logs/health:
+      receivers: [routing]
+      exporters: [debug]
+`,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "collector.yaml")
+			if err := os.WriteFile(path, []byte(tc.body), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := Load(path); err == nil {
+				t.Fatal("expected routing shape to be rejected")
+			}
+		})
+	}
+}

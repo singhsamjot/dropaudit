@@ -24,6 +24,25 @@ func TestScanDoesNotInventTailPolicy(t *testing.T) {
 	}
 }
 
+func TestScanNamesRoutingConditionWhenCollectorIdentifiesIt(t *testing.T) {
+	logs := `{"msg":"TransformContext after statement execution","statement":"route() where span.attributes[\"http.route\"] == \"/health\"","condition matched":true,"otelcol.component.id":"routing","otelcol.component.kind":"connector","TransformContext":{"span":{"span_id":"1111111111111111","trace_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}}
+{"msg":"TransformContext after statement execution","statement":"route() where span.attributes[\"http.route\"] == \"/health\"","condition matched":false,"otelcol.component.id":"routing","otelcol.component.kind":"connector","TransformContext":{"span":{"span_id":"2222222222222222","trace_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}}`
+	scan := scanLogs(logs)
+	if got := matchingRouteCondition(scan, "routing", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "1111111111111111"); got != `span.attributes["http.route"] == "/health"` {
+		t.Fatalf("matched condition = %q", got)
+	}
+	if got := matchingRouteCondition(scan, "routing", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "2222222222222222"); got != `span.attributes["http.route"] == "/health"` {
+		t.Fatalf("unmatched condition = %q", got)
+	}
+}
+
+func TestScanDoesNotInventARouteCondition(t *testing.T) {
+	scan := scanLogs(`{"msg":"Alpha component. May change in the future.","otelcol.component.id":"routing","otelcol.component.kind":"connector"}`)
+	if matchingRouteCondition(scan, "routing", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "2222222222222222") != "" {
+		t.Fatal("route condition was named without a Collector evaluation")
+	}
+}
+
 func TestScanMemoryAndQueuePressure(t *testing.T) {
 	scan := scanLogs(`{"level":"warn","caller":"memorylimiter@v0.167.0/memorylimiter.go:303","msg":"Memory usage is above soft limit. Refusing data."}
 {"msg":"Dropping data because sending_queue is full","otelcol.component.id":"otlp"}`)
