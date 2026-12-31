@@ -48,7 +48,7 @@ For each span in the capture, the result is exported, dropped, or partial when o
 - When the cause cannot be named, the result says unknown.
 - A span id that is not in the capture is reported as not in the capture.
 
-The audit keeps the traces processors from the config. It replaces receivers with a local OTLP HTTP receiver and exporters with a file exporter, so the replay does not contact a backend. It raises the Collector log level to read the Collector's own evaluation. This version audits one traces pipeline, or one traces routing connector and the traces pipelines that connector names.
+The audit keeps the traces processors from the config. It replaces receivers with a local OTLP HTTP receiver and exporters with a file exporter, so the replay does not contact a backend. It raises the Collector log level to read the Collector's own evaluation. This version audits one traces pipeline, or one traces routing connector and the traces pipelines that connector names. That audit covers span routes, resource routes, and `action: copy` on that connector. A route that depends on `otelcol.client.metadata`, `otelcol.grpc.metadata`, or the deprecated `request` context is refused unless this replay carries that metadata. A capture does not contain HTTP or gRPC headers.
 
 For each span, the result names every destination pipeline that exported it. If a destination received the span and then dropped it, the result names that processor when prefix replay can name it, even when another destination exported the same span. One export is not the whole answer. A span dropped on the destination pipeline names that processor when prefix replay can name it. A span that matches no route is reported from what this pinned Collector exported. A route condition is named only when the Collector identifies it.
 
@@ -76,7 +76,7 @@ dropaudit still answers one capture, one span, from a real Collector run. It doe
 - It is not the first Collector debugger, the first replay tool, or a replacement for Signal Studio, otelsight, the debug exporter, or the Collector's own metrics.
 - It does not explain a span the SDK never exported, a span dropped before the Collector, or a span the backend lost.
 - A capture plus a config does not diagnose a live cluster. Sampling, batching, and memory pressure depend on timing the capture may not contain.
-- This version covers traces, one pinned Collector Contrib release, one traces pipeline, and one traces routing connector, including `action: copy` on that connector. Other connectors, logs, metrics, and exporters that fail after acceptance are not covered; those results stay unknown or are refused.
+- This version covers traces, one pinned Collector Contrib release, one traces pipeline, and one traces routing connector, including `action: copy` on that connector. A route that depends on request metadata is refused unless this replay carries that metadata; a capture does not contain HTTP or gRPC headers. Other connectors, logs, metrics, a second routing connector, fan-out from the input pipeline, and exporters that fail after acceptance are not covered; those results stay unknown or are refused.
 - A span exported by one destination can still be dropped by another. One export is not the whole answer.
 - A span that matched no route is reported from this replay. The command does not invent a route condition the Collector did not identify.
 - A probabilistic sampling drop is a decision from this replay. It is not a stable property of that span.
