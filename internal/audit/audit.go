@@ -13,6 +13,7 @@ import (
 const (
 	ResultExported     = "exported"
 	ResultDropped      = "dropped"
+	ResultPartial      = "partial"
 	ResultNotInCapture = "not_in_capture"
 	CauseFilter        = "filter"
 	CauseTailSampling  = "tail_sampling"
@@ -22,17 +23,29 @@ const (
 	CauseUnknown       = "unknown"
 )
 
-// SpanResult is the audit answer for one span id.
-type SpanResult struct {
-	TraceID   string `json:"traceId,omitempty"`
-	SpanID    string `json:"spanId"`
-	Name      string `json:"name,omitempty"`
+// DestResult is the audit answer for one span on one routed pipeline.
+type DestResult struct {
+	Pipeline  string `json:"pipeline"`
 	Result    string `json:"result"`
 	Processor string `json:"processor,omitempty"`
 	Cause     string `json:"cause,omitempty"`
 	Condition string `json:"condition,omitempty"`
 	Policy    string `json:"policy,omitempty"`
 	Detail    string `json:"detail,omitempty"`
+}
+
+// SpanResult is the audit answer for one span id.
+type SpanResult struct {
+	TraceID      string       `json:"traceId,omitempty"`
+	SpanID       string       `json:"spanId"`
+	Name         string       `json:"name,omitempty"`
+	Result       string       `json:"result"`
+	Processor    string       `json:"processor,omitempty"`
+	Cause        string       `json:"cause,omitempty"`
+	Condition    string       `json:"condition,omitempty"`
+	Policy       string       `json:"policy,omitempty"`
+	Detail       string       `json:"detail,omitempty"`
+	Destinations []DestResult `json:"destinations,omitempty"`
 }
 
 // Report is the full command output.
@@ -268,19 +281,24 @@ func runRouting(ctx context.Context, opt Options, pipe *config.Pipeline, payload
 		fullScan.MemoryPressure = true
 	}
 
-	needIsolate := false
+	inputPipe := &config.Pipeline{Name: pipe.Routing.Input, Processors: pipe.Routing.InputProcessors, Raw: pipe.Raw}
+	inputPrefix := make([]map[string]capture.Span, len(pipe.Routing.InputProcessors)+1)
+	routed, err := collector.ReplayRouting(ctx, opt.Collector, pipe, collector.RoutingPlan{
+		InputCount: len(pipe.Routing.InputProcessors),
+		DestCount:  pipe.Routing.ZeroDestCounts(),
+	}, payloads)
+	if err != nil {
+		return nil, fmt.Errorf("replay routing without destination processors: %w", err)
+	}
+
+	needInput := false
 	for _, span := range spans {
 		if _, ok := full.Exported[key(span)]; !ok {
-			needIsolate = true
+			needInput = true
 			break
 		}
 	}
-
-	inputPipe := &config.Pipeline{Name: pipe.Routing.Input, Processors: pipe.Routing.InputProcessors, Raw: pipe.Raw}
-	inputPrefix := make([]map[string]capture.Span, len(pipe.Routing.InputProcessors)+1)
-	var routed *collector.Result
-	destPrefix := map[string][]map[string]capture.Span{}
-	if needIsolate {
+	if needInput {
 		for n := 0; n <= len(pipe.Routing.InputProcessors); n++ {
 			run, err := collector.Replay(ctx, opt.Collector, inputPipe, n, payloads)
 			if err != nil {
@@ -288,31 +306,29 @@ func runRouting(ctx context.Context, opt Options, pipe *config.Pipeline, payload
 			}
 			inputPrefix[n] = run.Exported
 		}
-		routed, err = collector.ReplayRouting(ctx, opt.Collector, pipe, collector.RoutingPlan{
-			InputCount: len(pipe.Routing.InputProcessors),
-			DestCount:  pipe.Routing.ZeroDestCounts(),
-		}, payloads)
-		if err != nil {
-			return nil, fmt.Errorf("replay routing without destination processors: %w", err)
+	}
+
+	destPrefix := map[string][]map[string]capture.Span{}
+	for _, dest := range pipe.Routing.Destinations {
+		if !destDroppedReceived(spans, dest.Name, routed, full) {
+			continue
 		}
-		for _, dest := range pipe.Routing.Destinations {
-			prefix := make([]map[string]capture.Span, len(dest.Processors)+1)
-			prefix[0] = pipelineExport(routed, dest.Name)
-			prefix[len(dest.Processors)] = pipelineExport(full, dest.Name)
-			for n := 1; n < len(dest.Processors); n++ {
-				counts := pipe.Routing.FullDestCounts()
-				counts[dest.Name] = n
-				run, err := collector.ReplayRouting(ctx, opt.Collector, pipe, collector.RoutingPlan{
-					InputCount: len(pipe.Routing.InputProcessors),
-					DestCount:  counts,
-				}, payloads)
-				if err != nil {
-					return nil, fmt.Errorf("replay %s with %d processors: %w", dest.Name, n, err)
-				}
-				prefix[n] = pipelineExport(run, dest.Name)
+		prefix := make([]map[string]capture.Span, len(dest.Processors)+1)
+		prefix[0] = pipelineExport(routed, dest.Name)
+		prefix[len(dest.Processors)] = pipelineExport(full, dest.Name)
+		for n := 1; n < len(dest.Processors); n++ {
+			counts := pipe.Routing.FullDestCounts()
+			counts[dest.Name] = n
+			run, err := collector.ReplayRouting(ctx, opt.Collector, pipe, collector.RoutingPlan{
+				InputCount: len(pipe.Routing.InputProcessors),
+				DestCount:  counts,
+			}, payloads)
+			if err != nil {
+				return nil, fmt.Errorf("replay %s with %d processors: %w", dest.Name, n, err)
 			}
-			destPrefix[dest.Name] = prefix
+			prefix[n] = pipelineExport(run, dest.Name)
 		}
+		destPrefix[dest.Name] = prefix
 	}
 
 	report := &Report{Collector: opt.Collector.Version}
@@ -337,26 +353,40 @@ func runRouting(ctx context.Context, opt Options, pipe *config.Pipeline, payload
 	}
 
 	for _, span := range wanted {
-		if _, ok := full.Exported[key(span)]; ok {
-			report.Spans = append(report.Spans, SpanResult{
-				TraceID: span.TraceID,
-				SpanID:  span.SpanID,
-				Name:    span.Name,
-				Result:  ResultExported,
-			})
-			continue
-		}
 		report.Spans = append(report.Spans, attributeRouting(span, pipe, inputPipe, inputPrefix, routed, destPrefix, full, fullScan))
 	}
 	return report, nil
+}
+
+func destDroppedReceived(spans []capture.Span, destName string, routed, full *collector.Result) bool {
+	received := pipelineExport(routed, destName)
+	exported := pipelineExport(full, destName)
+	for _, span := range spans {
+		k := key(span)
+		if _, ok := received[k]; !ok {
+			continue
+		}
+		if _, ok := exported[k]; !ok {
+			return true
+		}
+	}
+	return false
 }
 
 func attributeRouting(span capture.Span, pipe, inputPipe *config.Pipeline, inputPrefix []map[string]capture.Span, routed *collector.Result, destPrefix map[string][]map[string]capture.Span, full *collector.Result, scan logScan) SpanResult {
 	if processor := droppingProcessor(span, inputPipe, inputPrefix); processor != "" {
 		return attribute(span, inputPipe, inputPrefix, full, scan)
 	}
-	destName := receivingPipeline(span, routed)
-	if destName == "" {
+	destNames := receivingPipelines(span, pipe.Routing, routed)
+	if len(destNames) == 0 {
+		if _, ok := full.Exported[key(span)]; ok {
+			return SpanResult{
+				TraceID: span.TraceID,
+				SpanID:  span.SpanID,
+				Name:    span.Name,
+				Result:  ResultExported,
+			}
+		}
 		out := SpanResult{
 			TraceID:   span.TraceID,
 			SpanID:    span.SpanID,
@@ -379,22 +409,67 @@ func attributeRouting(span capture.Span, pipe, inputPipe *config.Pipeline, input
 		}
 		return out
 	}
-	dest, _ := pipe.Routing.DestByName(destName)
-	destPipe := &config.Pipeline{Name: dest.Name, Processors: dest.Processors, Raw: pipe.Raw}
-	return attribute(span, destPipe, destPrefix[dest.Name], full, scan)
+
+	out := SpanResult{
+		TraceID: span.TraceID,
+		SpanID:  span.SpanID,
+		Name:    span.Name,
+	}
+	exported := 0
+	dropped := 0
+	var lastDrop DestResult
+	for _, destName := range destNames {
+		destResult := DestResult{Pipeline: destName, Result: ResultExported}
+		if _, ok := pipelineExport(full, destName)[key(span)]; ok {
+			exported++
+			out.Destinations = append(out.Destinations, destResult)
+			continue
+		}
+		dropped++
+		dest, _ := pipe.Routing.DestByName(destName)
+		destPipe := &config.Pipeline{Name: dest.Name, Processors: dest.Processors, Raw: pipe.Raw}
+		attr := attribute(span, destPipe, destPrefix[dest.Name], full, scan)
+		destResult = DestResult{
+			Pipeline:  destName,
+			Result:    ResultDropped,
+			Processor: attr.Processor,
+			Cause:     attr.Cause,
+			Condition: attr.Condition,
+			Policy:    attr.Policy,
+			Detail:    attr.Detail,
+		}
+		lastDrop = destResult
+		out.Destinations = append(out.Destinations, destResult)
+	}
+	switch {
+	case exported > 0 && dropped == 0:
+		out.Result = ResultExported
+	case exported == 0 && dropped > 0:
+		out.Result = ResultDropped
+		out.Processor = lastDrop.Processor
+		out.Cause = lastDrop.Cause
+		out.Condition = lastDrop.Condition
+		out.Policy = lastDrop.Policy
+		out.Detail = lastDrop.Detail
+	default:
+		out.Result = ResultPartial
+		out.Detail = "a destination exported this span and another destination dropped it"
+	}
+	return out
 }
 
-func receivingPipeline(span capture.Span, routed *collector.Result) string {
-	if routed == nil {
-		return ""
+func receivingPipelines(span capture.Span, routing *config.Routing, routed *collector.Result) []string {
+	if routed == nil || routing == nil {
+		return nil
 	}
 	k := key(span)
-	for name, exported := range routed.ExportedByPipeline {
-		if _, ok := exported[k]; ok {
-			return name
+	var names []string
+	for _, dest := range routing.Destinations {
+		if _, ok := pipelineExport(routed, dest.Name)[k]; ok {
+			names = append(names, dest.Name)
 		}
 	}
-	return ""
+	return names
 }
 
 func pipelineExport(run *collector.Result, name string) map[string]capture.Span {

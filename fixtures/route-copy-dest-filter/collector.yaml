@@ -1,0 +1,42 @@
+receivers:
+  otlp:
+    protocols:
+      http:
+        endpoint: 127.0.0.1:4318
+
+connectors:
+  routing:
+    default_pipelines: [traces/other]
+    table:
+      - condition: resource.attributes["env"] == "prod"
+        action: copy
+        pipelines: [traces/prod]
+      - condition: span.attributes["http.duration_ms"] > 1000
+        pipelines: [traces/high-latency]
+
+processors:
+  filter/health:
+    error_mode: ignore
+    traces:
+      span:
+        - 'attributes["http.route"] == "/health"'
+
+exporters:
+  debug:
+    verbosity: basic
+
+service:
+  pipelines:
+    traces/in:
+      receivers: [otlp]
+      exporters: [routing]
+    traces/prod:
+      receivers: [routing]
+      processors: [filter/health]
+      exporters: [debug]
+    traces/high-latency:
+      receivers: [routing]
+      exporters: [debug]
+    traces/other:
+      receivers: [routing]
+      exporters: [debug]

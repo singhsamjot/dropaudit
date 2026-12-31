@@ -3,6 +3,7 @@ package config
 import (
 	"fmt"
 	"path/filepath"
+	"sort"
 	"strings"
 
 	"gopkg.in/yaml.v3"
@@ -66,9 +67,6 @@ func loadRouting(root map[string]any, pipelines map[string]any, traces []string,
 
 func refuseUnsupportedRoutes(cfg map[string]any, pipelines map[string]any) error {
 	defaults := stringList(cfg["default_pipelines"])
-	if len(defaults) > 1 {
-		return fmt.Errorf("action copy to several pipelines is not covered in this version")
-	}
 	for _, name := range defaults {
 		if !isTracesPipeline(name) {
 			return fmt.Errorf("a route whose destination is not a traces pipeline is not covered in this version")
@@ -87,15 +85,12 @@ func refuseUnsupportedRoutes(cfg map[string]any, pipelines map[string]any) error
 			return fmt.Errorf("routing table[%d] is empty", i)
 		}
 		action, _ := row["action"].(string)
-		if strings.EqualFold(action, "copy") {
-			return fmt.Errorf("action copy to several pipelines is not covered in this version")
+		if action != "" && !strings.EqualFold(action, "move") && !strings.EqualFold(action, "copy") {
+			return fmt.Errorf("routing action %s is not covered in this version", action)
 		}
 		dests := stringList(row["pipelines"])
 		if len(dests) == 0 {
 			return fmt.Errorf("routing table[%d] names no pipelines", i)
-		}
-		if len(dests) > 1 {
-			return fmt.Errorf("action copy to several pipelines is not covered in this version")
 		}
 		for _, name := range dests {
 			if !isTracesPipeline(name) {
@@ -152,6 +147,9 @@ func routingPipelines(pipelines map[string]any, traces []string, connectorID str
 	if len(destinations) == 0 {
 		return "", nil, fmt.Errorf("the routing connector names no traces pipelines")
 	}
+	sort.Slice(destinations, func(i, j int) bool {
+		return destinations[i].Name < destinations[j].Name
+	})
 	return inputs[0], destinations, nil
 }
 

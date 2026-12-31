@@ -90,6 +90,10 @@ func runDemo(args []string) error {
 		{"Span that matches no route", "route-unmatched", ""},
 		{"Unmatched span with default_pipelines", "route-default", ""},
 		{"Routed span dropped by a destination filter", "route-dest-filter", ""},
+		{"Copy route exports one span through more than one pipeline", "route-copy", ""},
+		{"Copy route with a destination filter", "route-copy-dest-filter", ""},
+		{"Route that names two traces pipelines", "route-two-pipelines", ""},
+		{"Copy route drop beside another destination export", "route-copy-drop", ""},
 	}
 	for _, c := range cases {
 		fmt.Printf("== %s ==\n", c.title)
@@ -135,31 +139,48 @@ func writeReport(report *audit.Report, asJSON bool) error {
 		switch span.Result {
 		case audit.ResultExported:
 			fmt.Printf("span %s  %s  exported\n", span.SpanID, span.Name)
+		case audit.ResultPartial:
+			fmt.Printf("span %s  %s  partial", span.SpanID, span.Name)
+			if span.Detail != "" {
+				fmt.Printf("  %s", span.Detail)
+			}
+			fmt.Println()
 		case audit.ResultNotInCapture:
 			fmt.Printf("span %s  not in capture  %s\n", span.SpanID, span.Detail)
 		case audit.ResultDropped:
 			fmt.Printf("span %s  %s  dropped", span.SpanID, span.Name)
-			if span.Processor != "" {
-				fmt.Printf("  processor=%s", span.Processor)
-			}
-			if span.Cause != "" {
-				fmt.Printf("  cause=%s", span.Cause)
-			}
-			if span.Condition != "" {
-				fmt.Printf("  condition=%s", span.Condition)
-			}
-			if span.Policy != "" {
-				fmt.Printf("  policy=%s", span.Policy)
-			}
-			if span.Condition == "" && span.Policy == "" && span.Detail != "" {
-				fmt.Printf("  %s", span.Detail)
-			}
+			writeDropFields(span.Processor, span.Cause, span.Condition, span.Policy, span.Detail)
 			fmt.Println()
 		default:
 			fmt.Printf("span %s  %s\n", span.SpanID, span.Result)
 		}
+		for _, dest := range span.Destinations {
+			fmt.Printf("  %s  %s", dest.Pipeline, dest.Result)
+			if dest.Result == audit.ResultDropped {
+				writeDropFields(dest.Processor, dest.Cause, dest.Condition, dest.Policy, dest.Detail)
+			}
+			fmt.Println()
+		}
 	}
 	return nil
+}
+
+func writeDropFields(processor, cause, condition, policy, detail string) {
+	if processor != "" {
+		fmt.Printf("  processor=%s", processor)
+	}
+	if cause != "" {
+		fmt.Printf("  cause=%s", cause)
+	}
+	if condition != "" {
+		fmt.Printf("  condition=%s", condition)
+	}
+	if policy != "" {
+		fmt.Printf("  policy=%s", policy)
+	}
+	if condition == "" && policy == "" && detail != "" {
+		fmt.Printf("  %s", detail)
+	}
 }
 
 func findFixtures() string {

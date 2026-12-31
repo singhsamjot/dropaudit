@@ -4,7 +4,7 @@
 
 A trace can be complete in the application and missing in the backend because a Collector dropped it. Internal metrics count drops per processor. They do not say which span disappeared, or which filter condition matched.
 
-dropaudit takes a Collector config and an OTLP JSON capture, runs `otelcol-contrib` 0.167.0, and reports each span in the capture as exported or dropped. It does not reimplement OTTL, tail sampling, or the memory limiter.
+dropaudit takes a Collector config and an OTLP JSON capture, runs `otelcol-contrib` 0.167.0, and reports each span in the capture as exported, dropped, or partial when one routed destination exported the span and another dropped it. It does not reimplement OTTL, tail sampling, or the memory limiter.
 
 ## See it on your machine
 
@@ -16,7 +16,7 @@ export DROPAUDIT_COLLECTOR="$PWD/.cache/otelcol-contrib"
 go run ./cmd/dropaudit demo
 ```
 
-The demo runs seven local fixtures:
+The demo runs eleven local fixtures:
 
 - a health-check span dropped by a filter, and a sibling span that is exported
 - a tail-sampling drop, kept separate from a filter drop
@@ -25,6 +25,10 @@ The demo runs seven local fixtures:
 - a span that matches no route, with no `default_pipelines`, reported from what the pinned Collector exported
 - the same unmatched span with `default_pipelines` set, exported by the default pipeline
 - a span that takes a route and is then dropped by a filter on the destination pipeline, named as that filter
+- the traces `action: copy` example, where one span can leave through more than one pipeline
+- the same copy table with `filter/health` on `traces/prod`, where one destination can drop a span that another destination still exports
+- a route that names two traces pipelines
+- a copy route that sends a span to a destination that drops it while another destination still exports it
 
 `fixtures/otelcol-contrib-version.txt` records `otelcol-contrib --version` for the release these fixtures were checked against.
 
@@ -35,7 +39,7 @@ go run ./cmd/dropaudit --config collector.yaml --capture traces.json
 go run ./cmd/dropaudit --config collector.yaml --capture traces.json --span-id ffffffffffffffff
 ```
 
-For each span in the capture, the result is exported or dropped. If it was dropped, the result names the processor.
+For each span in the capture, the result is exported, dropped, or partial when one destination exported the span and another dropped it. If a destination dropped it, the result names the processor.
 
 - A filter condition is named only when the Collector's own debug evaluation identifies that condition for that span.
 - A tail-sampling decision names the policy only when the processor reports one. Collector Contrib 0.167.0 records a policy name on sampled spans when `processor.tailsamplingprocessor.recordpolicy` is enabled. It does not report a policy name for a dropped trace, so that policy stays unnamed.
@@ -46,7 +50,7 @@ For each span in the capture, the result is exported or dropped. If it was dropp
 
 The audit keeps the traces processors from the config. It replaces receivers with a local OTLP HTTP receiver and exporters with a file exporter, so the replay does not contact a backend. It raises the Collector log level to read the Collector's own evaluation. This version audits one traces pipeline, or one traces routing connector and the traces pipelines that connector names.
 
-A span that appears in any routed export is exported. A span dropped on the destination pipeline names that processor when prefix replay can name it. A span that matches no route is reported from what this pinned Collector exported. A route condition is named only when the Collector identifies it.
+For each span, the result names every destination pipeline that exported it. If a destination received the span and then dropped it, the result names that processor when prefix replay can name it, even when another destination exported the same span. One export is not the whole answer. A span dropped on the destination pipeline names that processor when prefix replay can name it. A span that matches no route is reported from what this pinned Collector exported. A route condition is named only when the Collector identifies it.
 
 ## The idea is not new
 
@@ -72,7 +76,8 @@ dropaudit still answers one capture, one span, from a real Collector run. It doe
 - It is not the first Collector debugger, the first replay tool, or a replacement for Signal Studio, otelsight, the debug exporter, or the Collector's own metrics.
 - It does not explain a span the SDK never exported, a span dropped before the Collector, or a span the backend lost.
 - A capture plus a config does not diagnose a live cluster. Sampling, batching, and memory pressure depend on timing the capture may not contain.
-- This version covers traces, one pinned Collector Contrib release, one traces pipeline, and one traces routing connector. Other connectors, logs, metrics, `action: copy` to several pipelines, and exporters that fail after acceptance are not covered; those results stay unknown or are refused.
+- This version covers traces, one pinned Collector Contrib release, one traces pipeline, and one traces routing connector, including `action: copy` on that connector. Other connectors, logs, metrics, and exporters that fail after acceptance are not covered; those results stay unknown or are refused.
+- A span exported by one destination can still be dropped by another. One export is not the whole answer.
 - A span that matched no route is reported from this replay. The command does not invent a route condition the Collector did not identify.
 - A probabilistic sampling drop is a decision from this replay. It is not a stable property of that span.
 - The idea is not new.
