@@ -1,0 +1,44 @@
+receivers:
+  otlp:
+    protocols:
+      http:
+        endpoint: 127.0.0.1:4318
+
+connectors:
+  routing:
+    default_pipelines: [traces/other]
+    table:
+      - condition: span.name == "GET /health"
+        pipelines: [traces/health]
+
+processors:
+  transform/spanid:
+    error_mode: ignore
+    trace_statements:
+      - context: span
+        statements:
+          - set(span_id, SpanID(0x2222222222222222)) where span_id == SpanID(0x1111111111111111)
+  transform/destname:
+    error_mode: ignore
+    trace_statements:
+      - context: span
+        statements:
+          - set(name, "GET /cart") where name == "GET /health"
+
+exporters:
+  debug:
+    verbosity: basic
+
+service:
+  pipelines:
+    traces/in:
+      receivers: [otlp]
+      processors: [transform/spanid]
+      exporters: [routing]
+    traces/health:
+      receivers: [routing]
+      processors: [transform/destname]
+      exporters: [debug]
+    traces/other:
+      receivers: [routing]
+      exporters: [debug]

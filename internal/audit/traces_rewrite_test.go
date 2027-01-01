@@ -191,6 +191,57 @@ func TestExportedSpanMatchPairsASharedIdentityByName(t *testing.T) {
 	}
 }
 
+func TestDestExportedSpanMatchPairsANameRewriteByRewrittenIdentity(t *testing.T) {
+	siblings := []capture.Span{
+		{TraceID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", SpanID: "2222222222222222", Name: "GET /health"},
+		{TraceID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", SpanID: "2222222222222222", Name: "GET /cart"},
+	}
+	health := siblings[0]
+	received := []capture.Span{health}
+	renamedCart := []capture.Span{
+		{TraceID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", SpanID: "2222222222222222", Name: "GET /cart"},
+	}
+	got := destExportedSpanMatch(renamedCart, received, health, siblings)
+	if !got.Found || got.Ambiguous {
+		t.Fatalf("dest rename onto GET /cart = %+v", got)
+	}
+	renamedReady := []capture.Span{
+		{TraceID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", SpanID: "2222222222222222", Name: "GET /ready"},
+	}
+	got = destExportedSpanMatch(renamedReady, received, health, siblings)
+	if !got.Found || got.Ambiguous {
+		t.Fatalf("dest rename onto GET /ready = %+v", got)
+	}
+}
+
+func TestDestExportedSpanMatchDoesNotPairASiblingWhenTheDestinationReceivedTwoSpans(t *testing.T) {
+	siblings := []capture.Span{
+		{TraceID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", SpanID: "2222222222222222", Name: "GET /health"},
+		{TraceID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", SpanID: "2222222222222222", Name: "GET /cart"},
+	}
+	received := siblings
+	exported := []capture.Span{siblings[1]}
+	got := destExportedSpanMatch(exported, received, siblings[0], siblings)
+	if got.Found {
+		t.Fatalf("dropped health span was paired to the sibling cart export: %+v", got)
+	}
+}
+
+func TestDestExportedSpanMatchSaysWhenTwoExportsCannotBeToldApart(t *testing.T) {
+	siblings := []capture.Span{
+		{TraceID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", SpanID: "2222222222222222", Name: "GET /health"},
+		{TraceID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", SpanID: "2222222222222222", Name: "GET /cart"},
+	}
+	exported := []capture.Span{
+		{TraceID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", SpanID: "2222222222222222", Name: "GET /cart"},
+		{TraceID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", SpanID: "2222222222222222", Name: "GET /cart"},
+	}
+	got := destExportedSpanMatch(exported, siblings, siblings[0], siblings)
+	if !got.Found || !got.Ambiguous {
+		t.Fatalf("two dest exports with the same identity and name = %+v", got)
+	}
+}
+
 func TestExportedSpanMatchDoesNotTreatASiblingExportAsTheOtherSpan(t *testing.T) {
 	captureSpans := []capture.Span{
 		{TraceID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", SpanID: "1111111111111111", Name: "GET /health"},
