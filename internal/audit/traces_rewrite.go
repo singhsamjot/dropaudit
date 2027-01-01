@@ -14,6 +14,7 @@ type spanFate struct {
 	Rewriters     []string
 	DropProcessor string
 	Ambiguous     bool
+	Collapsed     bool
 	Seen          bool
 }
 
@@ -41,43 +42,151 @@ func followSpanFates(spans []capture.Span, prefixes [][]capture.Span, processors
 func applySpanPrefix(fates *[]spanFate, next []capture.Span, processor string) {
 	used := make([]bool, len(next))
 	matched := make([]bool, len(*fates))
+	followCollapsedSpans(fates, next, used, matched, processor)
 	matchSpanPrefix(fates, next, used, matched, true)
 	matchSpanPrefix(fates, next, used, matched, false)
 	var goneIdx []int
 	for i := range *fates {
 		fate := &(*fates)[i]
-		if !fate.Seen || fate.DropProcessor != "" || fate.Ambiguous || matched[i] {
+		if !fate.Seen || fate.DropProcessor != "" || fate.Ambiguous || fate.Collapsed || matched[i] {
 			continue
 		}
 		goneIdx = append(goneIdx, i)
 	}
 	var born []capture.Span
+	var bornIdx []int
 	for i, span := range next {
 		if !used[i] {
 			born = append(born, span)
+			bornIdx = append(bornIdx, i)
 		}
 	}
 	gone := make([]capture.Span, len(goneIdx))
 	for i, idx := range goneIdx {
 		gone[i] = (*fates)[idx].Current
 	}
-	pairs, ambiguous := pairRewrittenSpans(gone, born)
+	collapsed := collapseSpanGroups(gone, born)
+	remainGone := make([]int, 0, len(goneIdx))
+	remainGoneSpans := make([]capture.Span, 0, len(goneIdx))
+	usedBorn := map[int]bool{}
 	for gi, idx := range goneIdx {
+		if bi, ok := collapsed[gi]; ok {
+			fate := &(*fates)[idx]
+			fate.Collapsed = true
+			fate.Current = born[bi]
+			usedBorn[bi] = true
+			used[bornIdx[bi]] = true
+			continue
+		}
+		remainGone = append(remainGone, idx)
+		remainGoneSpans = append(remainGoneSpans, gone[gi])
+	}
+	remainBorn := make([]capture.Span, 0, len(born))
+	for bi, span := range born {
+		if usedBorn[bi] {
+			continue
+		}
+		remainBorn = append(remainBorn, span)
+	}
+	pairs, ambiguous := pairRewrittenSpans(remainGoneSpans, remainBorn)
+	for gi, idx := range remainGone {
 		fate := &(*fates)[idx]
 		if bi, ok := pairs[gi]; ok {
-			fate.Current = born[bi]
-			if spanIdentityChanged(gone[gi], born[bi]) {
+			fate.Current = remainBorn[bi]
+			if spanIdentityChanged(remainGoneSpans[gi], remainBorn[bi]) {
 				fate.Rewriters = append(fate.Rewriters, processor)
 			}
 			continue
 		}
-		if ambiguous && len(born) > 0 {
+		if ambiguous && len(remainBorn) > 0 {
 			fate.Ambiguous = true
 			fate.Rewriters = append(fate.Rewriters, processor)
 			continue
 		}
 		fate.DropProcessor = processor
 	}
+}
+
+// followCollapsedSpans keeps every collapsed leaf on the summary span this
+// Collector exported. Several capture spans can share that one summary.
+func followCollapsedSpans(fates *[]spanFate, next []capture.Span, used, matched []bool, processor string) {
+	for i := range *fates {
+		fate := &(*fates)[i]
+		if !fate.Collapsed || fate.DropProcessor != "" {
+			continue
+		}
+		found := collapsedSummaryIndex(next, fate.Current)
+		if found >= 0 {
+			used[found] = true
+			matched[i] = true
+			fate.Current = next[found]
+			continue
+		}
+		fate.DropProcessor = processor
+		matched[i] = true
+	}
+}
+
+// collapsedSummaryIndex finds the summary span this prefix exported for a
+// collapsed leaf. span_pruning mints a new summary span id on each replay, so
+// later prefixes are followed by the trace and name this Collector exported,
+// not by a span id from an earlier prefix.
+func collapsedSummaryIndex(next []capture.Span, current capture.Span) int {
+	if current.TraceID == "" || current.Name == "" {
+		return -1
+	}
+	found := -1
+	for j, span := range next {
+		if span.TraceID != current.TraceID || span.Name != current.Name {
+			continue
+		}
+		if found >= 0 {
+			return found
+		}
+		found = j
+	}
+	return found
+}
+
+// collapseSpanGroups records a many-to-one replacement observed in this prefix
+// export. Similar leaf spans that left, plus one summary span with the same
+// trace and name, are a collapse. The command does not reimplement the prune
+// and does not invent a span id.
+func collapseSpanGroups(gone, born []capture.Span) map[int]int {
+	out := map[int]int{}
+	if len(gone) < 2 || len(born) == 0 {
+		return out
+	}
+	type groupKey struct {
+		trace string
+		name  string
+	}
+	goneGroups := map[groupKey][]int{}
+	bornGroups := map[groupKey][]int{}
+	for i, span := range gone {
+		if span.TraceID == "" || span.Name == "" {
+			continue
+		}
+		k := groupKey{span.TraceID, span.Name}
+		goneGroups[k] = append(goneGroups[k], i)
+	}
+	for i, span := range born {
+		if span.TraceID == "" || span.Name == "" {
+			continue
+		}
+		k := groupKey{span.TraceID, span.Name}
+		bornGroups[k] = append(bornGroups[k], i)
+	}
+	for k, goneIdx := range goneGroups {
+		bornIdx := bornGroups[k]
+		if len(goneIdx) < 2 || len(bornIdx) != 1 {
+			continue
+		}
+		for _, gi := range goneIdx {
+			out[gi] = bornIdx[0]
+		}
+	}
+	return out
 }
 
 func pairCapturePrefix(fates *[]spanFate, start []capture.Span, used, matched []bool, requireName bool) {
@@ -104,7 +213,7 @@ func pairCapturePrefix(fates *[]spanFate, start []capture.Span, used, matched []
 func matchSpanPrefix(fates *[]spanFate, next []capture.Span, used, matched []bool, requireName bool) {
 	for i := range *fates {
 		fate := &(*fates)[i]
-		if !fate.Seen || fate.DropProcessor != "" || fate.Ambiguous || matched[i] {
+		if !fate.Seen || fate.DropProcessor != "" || fate.Ambiguous || fate.Collapsed || matched[i] {
 			continue
 		}
 		for j, span := range next {
@@ -133,14 +242,26 @@ func pairRewrittenSpans(gone, born []capture.Span) (map[int]int, bool) {
 	if pairSpansByUniqueKey(gone, born, pairs, func(s capture.Span) string { return s.Name }) {
 		return pairs, false
 	}
-	if pairSpansByUniqueKey(gone, born, pairs, func(s capture.Span) string { return s.TraceID }) {
+	if pairSpansByUniqueTraceAndName(gone, born, pairs) {
 		return pairs, false
 	}
 	if len(gone) == 1 && len(born) == 1 {
-		pairs[0] = 0
+		if gone[0].Name == "" || born[0].Name == "" || gone[0].Name == born[0].Name {
+			pairs[0] = 0
+			return pairs, false
+		}
 		return pairs, false
 	}
 	return pairs, true
+}
+
+func pairSpansByUniqueTraceAndName(gone, born []capture.Span, pairs map[int]int) bool {
+	return pairSpansByUniqueKey(gone, born, pairs, func(s capture.Span) string {
+		if s.TraceID == "" || s.Name == "" {
+			return ""
+		}
+		return s.TraceID + "\x00" + s.Name
+	})
 }
 
 func pairSpansByUniqueKey(gone, born []capture.Span, pairs map[int]int, keyFn func(capture.Span) string) bool {

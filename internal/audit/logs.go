@@ -197,6 +197,26 @@ func matchingCondition(scan logScan, component, traceID, spanID string) string {
 	return matchingConditionForSpan(scan, component, capture.Span{TraceID: traceID, SpanID: spanID})
 }
 
+func matchingConditionForCollapsedSpan(scan logScan, component string, span capture.Span) string {
+	if span.Name == "" {
+		return ""
+	}
+	var named string
+	for _, hit := range scan.Conditions {
+		if hit.Component != component || !hit.Match {
+			continue
+		}
+		if hit.TraceID != "" && hit.TraceID != span.TraceID {
+			continue
+		}
+		if hit.Name == span.Name && hit.Condition != "" {
+			named = hit.Condition
+			break
+		}
+	}
+	return named
+}
+
 func matchingConditionForSpan(scan logScan, component string, span capture.Span) string {
 	var named string
 	var fallback string

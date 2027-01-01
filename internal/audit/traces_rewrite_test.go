@@ -271,6 +271,124 @@ func TestExportedSpanMatchDoesNotInventASpanWhenNamesCollide(t *testing.T) {
 	}
 }
 
+func TestFollowSpanFatesCollapsesSimilarLeavesOntoTheSummarySpan(t *testing.T) {
+	spans := []capture.Span{
+		{TraceID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", SpanID: "1111111111111111", Name: "GET /checkout"},
+		{TraceID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", SpanID: "0000000000000002", Name: "SELECT"},
+		{TraceID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", SpanID: "0000000000000003", Name: "SELECT"},
+		{TraceID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", SpanID: "0000000000000004", Name: "SELECT"},
+		{TraceID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", SpanID: "0000000000000005", Name: "SELECT"},
+		{TraceID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", SpanID: "0000000000000006", Name: "SELECT"},
+	}
+	prefixes := [][]capture.Span{
+		spans,
+		{
+			{TraceID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", SpanID: "1111111111111111", Name: "GET /checkout"},
+			{TraceID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", SpanID: "bbbbbbbbbbbbbbbb", Name: "SELECT"},
+		},
+	}
+	fates := followSpanFates(spans, prefixes, []string{"span_pruning"})
+	if fates[0].Collapsed || fates[0].DropProcessor != "" || fates[0].Current.SpanID != "1111111111111111" {
+		t.Fatalf("parent fate = %+v", fates[0])
+	}
+	for _, fate := range fates[1:] {
+		if !fate.Collapsed {
+			t.Fatalf("leaf was not collapsed: %+v", fate)
+		}
+		if fate.Ambiguous || len(fate.Rewriters) != 0 {
+			t.Fatalf("collapsed leaf was treated as rewritten: %+v", fate)
+		}
+		if fate.Current.Name != "SELECT" || fate.Current.TraceID != "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" {
+			t.Fatalf("summary span = %+v", fate.Current)
+		}
+		if fate.Capture.SpanID == "bbbbbbbbbbbbbbbb" {
+			t.Fatalf("invented capture span id: %+v", fate)
+		}
+	}
+}
+
+func TestFollowSpanFatesNamesAFilterThatOmitsTheSummarySpan(t *testing.T) {
+	spans := []capture.Span{
+		{TraceID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", SpanID: "1111111111111111", Name: "GET /checkout"},
+		{TraceID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", SpanID: "0000000000000002", Name: "SELECT"},
+		{TraceID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", SpanID: "0000000000000003", Name: "SELECT"},
+		{TraceID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", SpanID: "0000000000000004", Name: "SELECT"},
+		{TraceID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", SpanID: "0000000000000005", Name: "SELECT"},
+		{TraceID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", SpanID: "0000000000000006", Name: "SELECT"},
+	}
+	prefixes := [][]capture.Span{
+		spans,
+		{
+			{TraceID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", SpanID: "1111111111111111", Name: "GET /checkout"},
+			{TraceID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", SpanID: "bbbbbbbbbbbbbbbb", Name: "SELECT"},
+		},
+		{
+			{TraceID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", SpanID: "1111111111111111", Name: "GET /checkout"},
+		},
+	}
+	fates := followSpanFates(spans, prefixes, []string{"span_pruning", "filter/select"})
+	if fates[0].DropProcessor != "" {
+		t.Fatalf("parent drop processor = %q", fates[0].DropProcessor)
+	}
+	for _, fate := range fates[1:] {
+		if fate.DropProcessor != "filter/select" {
+			t.Fatalf("collapsed leaf drop processor = %q", fate.DropProcessor)
+		}
+		if fate.Current.Name != "SELECT" {
+			t.Fatalf("summary name = %q", fate.Current.Name)
+		}
+	}
+}
+
+func TestFollowSpanFatesDoesNotPairADroppedParentWithTheSummarySpan(t *testing.T) {
+	spans := []capture.Span{
+		{TraceID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", SpanID: "1111111111111111", Name: "GET /checkout"},
+		{TraceID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", SpanID: "0000000000000002", Name: "SELECT"},
+		{TraceID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", SpanID: "0000000000000003", Name: "SELECT"},
+		{TraceID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", SpanID: "0000000000000004", Name: "SELECT"},
+		{TraceID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", SpanID: "0000000000000005", Name: "SELECT"},
+		{TraceID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", SpanID: "0000000000000006", Name: "SELECT"},
+	}
+	prefixes := [][]capture.Span{
+		spans,
+		{
+			{TraceID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", SpanID: "1111111111111111", Name: "GET /checkout"},
+			{TraceID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", SpanID: "bbbbbbbbbbbbbbbb", Name: "SELECT"},
+		},
+		{
+			{TraceID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", SpanID: "bbbbbbbbbbbbbbbb", Name: "SELECT"},
+		},
+	}
+	fates := followSpanFates(spans, prefixes, []string{"span_pruning", "filter/checkout"})
+	if fates[0].DropProcessor != "filter/checkout" {
+		t.Fatalf("parent drop processor = %q", fates[0].DropProcessor)
+	}
+	if fates[0].Current.SpanID != "1111111111111111" {
+		t.Fatalf("parent was paired to another span: %+v", fates[0].Current)
+	}
+	if len(fates[0].Rewriters) != 0 {
+		t.Fatalf("parent rewriters = %v", fates[0].Rewriters)
+	}
+	for _, fate := range fates[1:] {
+		if !fate.Collapsed || fate.DropProcessor != "" {
+			t.Fatalf("collapsed leaf fate = %+v", fate)
+		}
+	}
+}
+
+func TestPairRewrittenSpansDoesNotPairAParentWithASummaryByTraceID(t *testing.T) {
+	gone := []capture.Span{
+		{TraceID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", SpanID: "1111111111111111", Name: "GET /checkout"},
+	}
+	born := []capture.Span{
+		{TraceID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", SpanID: "bbbbbbbbbbbbbbbb", Name: "SELECT"},
+	}
+	pairs, ambiguous := pairRewrittenSpans(gone, born)
+	if len(pairs) != 0 {
+		t.Fatalf("paired a dropped parent with the summary span: %v ambiguous=%v", pairs, ambiguous)
+	}
+}
+
 func TestFollowSpanFatesPairsATraceIDRewriteBySpanID(t *testing.T) {
 	spans := []capture.Span{
 		{TraceID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", SpanID: "1111111111111111", Name: "GET /health"},
