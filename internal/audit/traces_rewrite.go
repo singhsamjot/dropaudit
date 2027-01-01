@@ -341,6 +341,51 @@ func indistinguishableCaptureSpan(span capture.Span, siblings []capture.Span) bo
 	return namedCaptureSiblings(siblings, span) > 1
 }
 
+func spansWithKey(spans []capture.Span, id string) []capture.Span {
+	var out []capture.Span
+	for _, span := range spans {
+		if key(span) == id {
+			out = append(out, span)
+		}
+	}
+	return out
+}
+
+// destExportedSpanMatch pairs a destination export after destination processors
+// may have rewritten the span name. When this destination received one span
+// with the rewritten identity and wrote one span with that identity, the
+// export is that span even if the name changed. If two exported spans still
+// share the identity and prefix replay cannot pair them by name, the match is
+// ambiguous.
+func destExportedSpanMatch(exported, received []capture.Span, span capture.Span, siblings []capture.Span) spanMatch {
+	got := exportedSpanMatch(exported, span, siblings)
+	if got.Found || span.SpanID == "" {
+		return got
+	}
+	id := key(span)
+	exportedSame := spansWithKey(exported, id)
+	receivedSame := spansWithKey(received, id)
+	if len(exportedSame) == 1 && len(receivedSame) == 1 {
+		return spanMatch{Found: true}
+	}
+	if len(exportedSame) > 1 {
+		return spanMatch{Found: true, Ambiguous: true}
+	}
+	return got
+}
+
+func destNameUnpaired(received, exported []capture.Span) bool {
+	used := make([]bool, len(exported))
+	matched := make([]bool, len(received))
+	matchReceivedSpans(received, exported, used, matched, true)
+	for _, ok := range matched {
+		if !ok {
+			return true
+		}
+	}
+	return false
+}
+
 func siblingOwnsExportedSpan(siblings []capture.Span, span, exported capture.Span) bool {
 	if exported.Name == "" {
 		return false
