@@ -168,6 +168,153 @@ func TestLogsDestinationRewriteThenFilterNamesTheFilter(t *testing.T) {
 	}
 }
 
+func TestLogDedupReportsFromTheExport(t *testing.T) {
+	report := runFixture(t, "logs-log-dedup", nil)
+	if len(report.Logs) != 3 {
+		t.Fatalf("logs = %+v", report.Logs)
+	}
+	health := logsByBody(report, "health check")
+	if len(health) != 2 {
+		t.Fatalf("health logs = %+v", health)
+	}
+	for _, record := range health {
+		if record.Result != ResultRewritten {
+			t.Fatalf("health log = %+v", record)
+		}
+		if record.Processor != "log_dedup" {
+			t.Fatalf("health processor = %q", record.Processor)
+		}
+		if record.Result == ResultDropped {
+			t.Fatal("exported health survivor was reported as dropped")
+		}
+		if !record.Indistinguishable {
+			t.Fatalf("identical health logs were told apart: %+v", record)
+		}
+	}
+	cart := logByBody(report, "cart ok")
+	if cart.Result != ResultRewritten || cart.Processor != "log_dedup" {
+		t.Fatalf("cart log = %+v", cart)
+	}
+}
+
+func TestLogDedupOmitsADistinctSpanIDFromTheExport(t *testing.T) {
+	report := runFixture(t, "logs-log-dedup-distinct-span-ids", nil)
+	kept := logBySpan(report, "1111111111111111")
+	if kept.Result != ResultRewritten || kept.Processor != "log_dedup" {
+		t.Fatalf("kept health log = %+v", kept)
+	}
+	omitted := logBySpan(report, "2222222222222222")
+	if omitted.Result != ResultDropped || omitted.Processor != "log_dedup" {
+		t.Fatalf("omitted health log = %+v", omitted)
+	}
+	if omitted.Result == ResultRewritten {
+		t.Fatal("omitted health log was reported as rewritten")
+	}
+	cart := logByBody(report, "cart ok")
+	if cart.Result != ResultRewritten || cart.Processor != "log_dedup" {
+		t.Fatalf("cart log = %+v", cart)
+	}
+}
+
+func TestLogDedupThenFilterNamesTheFilter(t *testing.T) {
+	report := runFixture(t, "logs-log-dedup-filter-health", nil)
+	health := logsByBody(report, "health check")
+	if len(health) != 2 {
+		t.Fatalf("health logs = %+v", health)
+	}
+	for _, record := range health {
+		if record.Result != ResultDropped {
+			t.Fatalf("health log = %+v", record)
+		}
+		if record.Processor != "filter/health" {
+			t.Fatalf("health processor = %q", record.Processor)
+		}
+		if record.Result == ResultRewritten {
+			t.Fatal("filtered health log was reported as rewritten")
+		}
+		if record.Condition != `attributes["http.route"] == "/health"` {
+			t.Fatalf("health condition = %q", record.Condition)
+		}
+	}
+	cart := logByBody(report, "cart ok")
+	if cart.Result != ResultRewritten || cart.Processor != "log_dedup" {
+		t.Fatalf("cart log = %+v", cart)
+	}
+}
+
+func TestLogDedupThenFilterNamesTheFilterForADistinctHealthLog(t *testing.T) {
+	report := runFixture(t, "logs-log-dedup-distinct-filter", nil)
+	health := logByBody(report, "health check")
+	if health.Result != ResultDropped || health.Processor != "filter/health" {
+		t.Fatalf("health log = %+v", health)
+	}
+	if health.Result == ResultRewritten {
+		t.Fatal("filtered health log was reported as rewritten")
+	}
+	if health.Condition != `attributes["http.route"] == "/health"` {
+		t.Fatalf("health condition = %q", health.Condition)
+	}
+	for _, body := range []string{"cart ok", "payment failed"} {
+		record := logByBody(report, body)
+		if record.Result != ResultRewritten || record.Processor != "log_dedup" {
+			t.Fatalf("%s = %+v", body, record)
+		}
+	}
+}
+
+func TestDestinationLogDedupReportsFromThatExport(t *testing.T) {
+	report := runFixture(t, "logs-log-dedup-route", nil)
+	health := logsByBody(report, "health check")
+	if len(health) != 2 {
+		t.Fatalf("health logs = %+v", health)
+	}
+	for _, record := range health {
+		if record.Result != ResultRewritten {
+			t.Fatalf("health log = %+v", record)
+		}
+		if destLogByName(record, "logs/app").Result != ResultRewritten {
+			t.Fatalf("health destinations = %+v", record.Destinations)
+		}
+		if destLogByName(record, "logs/app").Processor != "log_dedup" {
+			t.Fatalf("health destination processor = %+v", record.Destinations)
+		}
+	}
+	cart := logByBody(report, "cart ok")
+	if cart.Result != ResultRewritten {
+		t.Fatalf("cart log = %+v", cart)
+	}
+	if destLogByName(cart, "logs/app").Result != ResultRewritten {
+		t.Fatalf("cart destinations = %+v", cart.Destinations)
+	}
+}
+
+func TestDestinationLogDedupThenFilterNamesTheFilter(t *testing.T) {
+	report := runFixture(t, "logs-log-dedup-route-filter", nil)
+	health := logsByBody(report, "health check")
+	if len(health) != 2 {
+		t.Fatalf("health logs = %+v", health)
+	}
+	for _, record := range health {
+		if record.Result != ResultDropped {
+			t.Fatalf("health log = %+v", record)
+		}
+		if record.Result == ResultRewritten {
+			t.Fatal("filtered destination health log was reported as rewritten")
+		}
+		dest := destLogByName(record, "logs/app")
+		if dest.Result != ResultDropped || dest.Processor != "filter/health" {
+			t.Fatalf("health destination = %+v", dest)
+		}
+	}
+	cart := logByBody(report, "cart ok")
+	if cart.Result != ResultRewritten {
+		t.Fatalf("cart log = %+v", cart)
+	}
+	if destLogByName(cart, "logs/app").Result != ResultRewritten {
+		t.Fatalf("cart destinations = %+v", cart.Destinations)
+	}
+}
+
 func TestIdenticalDestinationRewrittenLogsCannotBeToldApart(t *testing.T) {
 	bin := requireCollector(t)
 	dir := t.TempDir()
@@ -1092,6 +1239,25 @@ func TestPinnedCollectorLogsPostedToTracesExportsNothing(t *testing.T) {
 func logByBody(report *Report, body string) LogResult {
 	for _, record := range report.Logs {
 		if record.Body == body {
+			return record
+		}
+	}
+	return LogResult{}
+}
+
+func logsByBody(report *Report, body string) []LogResult {
+	var out []LogResult
+	for _, record := range report.Logs {
+		if record.Body == body {
+			out = append(out, record)
+		}
+	}
+	return out
+}
+
+func logBySpan(report *Report, spanID string) LogResult {
+	for _, record := range report.Logs {
+		if record.SpanID == spanID {
 			return record
 		}
 	}

@@ -357,7 +357,7 @@ func parseCheckInterval(v any) (time.Duration, bool) {
 func processorsNeedHold(ids []string) bool {
 	for _, id := range ids {
 		switch config.ComponentType(id) {
-		case "tail_sampling", "groupbytrace":
+		case "tail_sampling", "groupbytrace", "log_dedup", "logdedup":
 			return true
 		}
 	}

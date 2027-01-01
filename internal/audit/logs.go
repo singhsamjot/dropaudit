@@ -8,15 +8,19 @@ import (
 )
 
 type conditionHit struct {
-	Component    string
-	Condition    string
-	SpanID       string
-	TraceID      string
-	ParentSpanID string
-	Name         string
-	Attributes   map[string]string
-	LogIdentity  string
-	Match        bool
+	Component     string
+	Condition     string
+	SpanID        string
+	TraceID       string
+	ParentSpanID  string
+	Name          string
+	Attributes    map[string]string
+	LogIdentity   string
+	LogBody       string
+	LogSpanID     string
+	LogTraceID    string
+	LogAttributes map[string]string
+	Match         bool
 }
 
 type routeHit struct {
@@ -89,6 +93,7 @@ func scanLogs(logs string) logScan {
 					hit.Attributes = capture.FlattenDebugMap(span["attributes"])
 				}
 				hit.LogIdentity = capture.IdentityFromDebug(ctx)
+				hit.LogBody, hit.LogTraceID, hit.LogSpanID, hit.LogAttributes = logFieldsFromDebug(ctx)
 			}
 			scan.Conditions = append(scan.Conditions, hit)
 		}
@@ -321,6 +326,100 @@ func matchingLogCondition(scan logScan, component, identity string) string {
 		}
 	}
 	return ""
+}
+
+// matchingLogConditionForRecord names a filter condition for a log record
+// after log_dedup. That processor remints the timestamp on each replay, so
+// the debug identity from the full run is not the identity prefix replay saw.
+// The match uses the body, span id, and attributes the capture or this export
+// carried. The command does not invent a log identity.
+func matchingLogConditionForRecord(scan logScan, component string, record capture.LogRecord) string {
+	if cond := matchingLogCondition(scan, component, record.Identity); cond != "" {
+		return cond
+	}
+	if record.Body == "" {
+		return ""
+	}
+	var named string
+	for _, hit := range scan.Conditions {
+		if hit.Component != component || !hit.Match || hit.Condition == "" {
+			continue
+		}
+		if hit.LogBody != record.Body {
+			continue
+		}
+		if record.SpanID != "" && hit.LogSpanID != "" && record.SpanID != hit.LogSpanID {
+			continue
+		}
+		if record.TraceID != "" && hit.LogTraceID != "" && record.TraceID != hit.LogTraceID {
+			continue
+		}
+		if !logAttributesKept(record.Attributes, hit.LogAttributes) {
+			continue
+		}
+		if named != "" && named != hit.Condition {
+			return named
+		}
+		named = hit.Condition
+	}
+	return named
+}
+
+func logFieldsFromDebug(ctx map[string]any) (body, traceID, spanID string, attrs map[string]string) {
+	if ctx == nil {
+		return "", "", "", nil
+	}
+	record, _ := ctx["log_record"].(map[string]any)
+	if record == nil {
+		return "", "", "", nil
+	}
+	body = debugLogBody(record["body"])
+	traceID, _ = capture.NormalizeID(debugLogString(record["trace_id"]))
+	spanID, _ = capture.NormalizeID(debugLogString(record["span_id"]))
+	attrs = capture.FlattenDebugMap(record["attributes"])
+	return body, traceID, spanID, attrs
+}
+
+func debugLogBody(v any) string {
+	if v == nil {
+		return ""
+	}
+	if s, ok := v.(string); ok {
+		return s
+	}
+	if m, ok := v.(map[string]any); ok {
+		if s, ok := m["stringValue"].(string); ok {
+			return s
+		}
+		if s, ok := m["string_value"].(string); ok {
+			return s
+		}
+	}
+	return ""
+}
+
+func debugLogString(v any) string {
+	s, _ := v.(string)
+	return s
+}
+
+func logAttributesKept(original, exported map[string]string) bool {
+	if len(original) == 0 {
+		return true
+	}
+	if len(exported) == 0 {
+		return false
+	}
+	for key, value := range original {
+		if logDedupAddedAttribute(key) {
+			continue
+		}
+		other, ok := exported[key]
+		if !ok || other != value {
+			return false
+		}
+	}
+	return true
 }
 
 func stringField(row map[string]any, key string) string {

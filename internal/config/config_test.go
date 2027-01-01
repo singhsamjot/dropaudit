@@ -159,6 +159,74 @@ service:
 	}
 }
 
+func TestLogDedupWaitUsesCollectorDefault(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "collector.yaml")
+	body := `
+receivers:
+  otlp:
+    protocols:
+      http:
+processors:
+  log_dedup:
+  filter/health:
+    error_mode: ignore
+    logs:
+      log_record:
+        - 'attributes["http.route"] == "/health"'
+exporters:
+  debug:
+service:
+  pipelines:
+    logs:
+      receivers: [otlp]
+      processors: [log_dedup, filter/health]
+      exporters: [debug]
+`
+	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	pipe, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := pipe.WaitFor(nil); got != 500*time.Millisecond {
+		t.Fatalf("empty prefix wait = %s", got)
+	}
+	if got := pipe.WaitFor([]string{"filter/health"}); got != 500*time.Millisecond {
+		t.Fatalf("filter prefix wait = %s", got)
+	}
+	if got := pipe.WaitFor([]string{"log_dedup"}); got != 11*time.Second {
+		t.Fatalf("default log_dedup wait = %s", got)
+	}
+	if got := pipe.DecisionWait(); got != 11*time.Second {
+		t.Fatalf("full pipeline wait = %s", got)
+	}
+
+	path = filepath.Join(dir, "short.yaml")
+	short := `
+processors:
+  log_dedup:
+    interval: 1s
+service:
+  pipelines:
+    logs:
+      receivers: [otlp]
+      processors: [log_dedup]
+      exporters: [debug]
+`
+	if err := os.WriteFile(path, []byte(short), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	pipe, err = Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := pipe.WaitFor([]string{"log_dedup"}); got != 2*time.Second {
+		t.Fatalf("short log_dedup wait = %s", got)
+	}
+}
+
 func TestRejectsConnectors(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "collector.yaml")
