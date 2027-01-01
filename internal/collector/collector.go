@@ -51,13 +51,14 @@ func Resolve(explicit string) (*Binary, error) {
 
 // Result is one Collector replay.
 type Result struct {
-	Exported           map[string]capture.Span
-	ExportedByPipeline map[string]map[string]capture.Span
-	ExportedLogs       []capture.LogRecord
-	Logs               string
-	HTTPStatus         []int
-	HTTPBody           []string
-	Refused            bool
+	Exported               map[string]capture.Span
+	ExportedByPipeline     map[string]map[string]capture.Span
+	ExportedLogs           []capture.LogRecord
+	ExportedLogsByPipeline map[string][]capture.LogRecord
+	Logs                   string
+	HTTPStatus             []int
+	HTTPBody               []string
+	Refused                bool
 }
 
 // RoutingPlan selects how many processors to keep on the input and destination pipelines.
@@ -220,6 +221,7 @@ func runCollector(ctx context.Context, bin *Binary, pipe *config.Pipeline, proce
 	logs, _ := os.ReadFile(logPath)
 	result.Logs = string(logs)
 	result.ExportedByPipeline = map[string]map[string]capture.Span{}
+	result.ExportedLogsByPipeline = map[string][]capture.LogRecord{}
 	for pipeline, exportPath := range exportPaths {
 		exported := map[string]capture.Span{}
 		if raw, err := os.ReadFile(exportPath); err == nil && len(bytes.TrimSpace(raw)) > 0 {
@@ -229,6 +231,7 @@ func runCollector(ctx context.Context, bin *Binary, pipe *config.Pipeline, proce
 					return nil, err
 				}
 				result.ExportedLogs = append(result.ExportedLogs, records...)
+				result.ExportedLogsByPipeline[pipeline] = records
 			} else {
 				spans, err := spansFromExport(raw)
 				if err != nil {
@@ -240,6 +243,8 @@ func runCollector(ctx context.Context, bin *Binary, pipe *config.Pipeline, proce
 					result.Exported[key] = span
 				}
 			}
+		} else if pipe.IsLogs() {
+			result.ExportedLogsByPipeline[pipeline] = nil
 		}
 		result.ExportedByPipeline[pipeline] = exported
 	}

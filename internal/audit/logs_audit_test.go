@@ -126,18 +126,261 @@ func TestTracesCaptureAgainstLogsConfigIsRefused(t *testing.T) {
 	}
 }
 
-func TestLogsRoutingIsRefused(t *testing.T) {
+func TestLogsRoutingNamesEveryExportingDestination(t *testing.T) {
+	report := runFixture(t, "logs-routing", nil)
+	east := logByBody(report, "east-1")
+	if east.Result != ResultExported {
+		t.Fatalf("east log = %+v", east)
+	}
+	if destLogByName(east, "logs/east").Result != ResultExported {
+		t.Fatalf("east destinations = %+v", east.Destinations)
+	}
+	if destLogByName(east, "logs/other").Result != "" {
+		t.Fatalf("east log was also named on logs/other: %+v", east.Destinations)
+	}
+	for _, body := range []string{"west-1", "no-region"} {
+		record := logByBody(report, body)
+		if record.Result != ResultExported {
+			t.Fatalf("%s = %+v", body, record)
+		}
+		if destLogByName(record, "logs/other").Result != ResultExported {
+			t.Fatalf("%s destinations = %+v", body, record.Destinations)
+		}
+		if destLogByName(record, "logs/east").Result != "" {
+			t.Fatalf("%s was named on logs/east: %+v", body, record.Destinations)
+		}
+	}
+}
+
+func TestUnmatchedLogsFollowThePinnedCollectorExport(t *testing.T) {
+	report := runFixture(t, "logs-route-unmatched", nil)
+	east := logByBody(report, "east-1")
+	if east.Result != ResultExported {
+		t.Fatalf("matched log = %+v", east)
+	}
+	if destLogByName(east, "logs/east").Result != ResultExported {
+		t.Fatalf("matched destinations = %+v", east.Destinations)
+	}
+	for _, body := range []string{"west-1", "no-region"} {
+		record := logByBody(report, body)
+		if record.Result != ResultDropped {
+			t.Fatalf("%s was omitted by the pinned Collector and reported as %+v", body, record)
+		}
+		if record.Processor != "routing" {
+			t.Fatalf("%s drop named %q, want the routing connector", body, record.Processor)
+		}
+		if record.Condition != `log.attributes["region"] == "east"` {
+			t.Fatalf("%s condition = %q", body, record.Condition)
+		}
+	}
+}
+
+func TestLogsDestinationFilterIsNamedInsteadOfTheRouter(t *testing.T) {
+	report := runFixture(t, "logs-route-dest-filter", nil)
+	health := logByBody(report, "east-health")
+	if health.Result != ResultDropped || health.Processor != "filter/health" {
+		t.Fatalf("destination drop = %+v", health)
+	}
+	if health.Processor == "routing" {
+		t.Fatal("destination filter drop was reported as the router")
+	}
+	if health.Condition != `body == "east-health"` {
+		t.Fatalf("destination filter condition = %q", health.Condition)
+	}
+	if destLogByName(health, "logs/east").Processor != "filter/health" {
+		t.Fatalf("east destination = %+v", health.Destinations)
+	}
+	errLog := logByBody(report, "east-error")
+	if errLog.Result != ResultExported || destLogByName(errLog, "logs/east").Result != ResultExported {
+		t.Fatalf("east-error = %+v", errLog)
+	}
+	west := logByBody(report, "west-1")
+	if west.Result != ResultExported || destLogByName(west, "logs/other").Result != ResultExported {
+		t.Fatalf("west-1 = %+v", west)
+	}
+}
+
+func TestIdenticalRoutedLogsCannotBeToldApart(t *testing.T) {
+	report := runFixture(t, "logs-identical-routing", nil)
+	var east []LogResult
+	for _, record := range report.Logs {
+		if record.Body == "east-1" {
+			east = append(east, record)
+		}
+	}
+	if len(east) != 2 {
+		t.Fatalf("east logs = %+v", report.Logs)
+	}
+	for _, record := range east {
+		if record.Result != ResultExported {
+			t.Fatalf("east log = %+v", record)
+		}
+		if destLogByName(record, "logs/east").Result != ResultExported {
+			t.Fatalf("east destinations = %+v", record.Destinations)
+		}
+		if !record.Indistinguishable {
+			t.Fatalf("identical east log was reported as distinguishable: %+v", record)
+		}
+		if !strings.Contains(record.Detail, "cannot be told apart") {
+			t.Fatalf("identical east log did not say the records cannot be told apart: %+v", record)
+		}
+		if record.SpanID != "" {
+			t.Fatalf("invented span id %q", record.SpanID)
+		}
+	}
+	west := logByBody(report, "west-1")
+	if west.Result != ResultExported || destLogByName(west, "logs/other").Result != ResultExported {
+		t.Fatalf("west-1 = %+v", west)
+	}
+}
+
+func TestLogsResourceRouteIsReportedFromTheExport(t *testing.T) {
+	report := runFixture(t, "logs-route-resource", nil)
+	if len(report.Logs) != 3 {
+		t.Fatalf("logs = %+v", report.Logs)
+	}
+	for _, record := range report.Logs {
+		if record.Result != ResultExported {
+			t.Fatalf("resource-routed log = %+v", record)
+		}
+		if destLogByName(record, "logs/checkout").Result != ResultExported {
+			t.Fatalf("resource destinations = %+v", record.Destinations)
+		}
+		if record.Condition != "" {
+			t.Fatalf("resource evaluation was reported as identifying one log record: %+v", record)
+		}
+	}
+}
+
+func TestLogsCopyRouteIsRefused(t *testing.T) {
 	bin := requireCollector(t)
 	_, err := Run(context.Background(), Options{
-		ConfigPath:  filepath.Join("..", "..", "fixtures", "logs-routing", "collector.yaml"),
-		CapturePath: filepath.Join("..", "..", "fixtures", "logs-routing", "capture.json"),
+		ConfigPath:  filepath.Join("..", "..", "fixtures", "logs-route-copy", "collector.yaml"),
+		CapturePath: filepath.Join("..", "..", "fixtures", "logs-route-copy", "capture.json"),
 		Collector:   bin,
 	})
 	if err == nil {
-		t.Fatal("expected logs routing to be refused")
+		t.Fatal("expected logs action: copy to be refused")
 	}
-	if !strings.Contains(err.Error(), "logs routing") {
+	if !strings.Contains(err.Error(), "logs action: copy") {
 		t.Fatalf("error = %v", err)
+	}
+}
+
+func TestLogsMetadataRouteIsRefused(t *testing.T) {
+	bin := requireCollector(t)
+	_, err := Run(context.Background(), Options{
+		ConfigPath:  filepath.Join("..", "..", "fixtures", "logs-route-metadata", "collector.yaml"),
+		CapturePath: filepath.Join("..", "..", "fixtures", "logs-route-metadata", "capture.json"),
+		Collector:   bin,
+	})
+	if err == nil {
+		t.Fatal("expected the logs metadata route to be refused")
+	}
+	if !strings.Contains(err.Error(), "request metadata") {
+		t.Fatalf("error = %v", err)
+	}
+	if strings.Contains(err.Error(), "logs/other") || strings.Contains(err.Error(), "logs/acme") {
+		t.Fatalf("refusal named a destination: %v", err)
+	}
+}
+
+func destLogByName(record LogResult, name string) DestResult {
+	for _, dest := range record.Destinations {
+		if dest.Pipeline == name {
+			return dest
+		}
+	}
+	return DestResult{}
+}
+
+func TestPinnedCollectorLogsRouting(t *testing.T) {
+	bin := requireCollector(t)
+	routed := replayPinnedLogsRouting(t, bin.Path, filepath.Join("..", "..", "fixtures", "logs-routing", "collector.yaml"), filepath.Join("..", "..", "fixtures", "logs-routing", "capture.json"))
+	if routed.Status != 200 {
+		t.Fatalf("logs-routing status %d", routed.Status)
+	}
+	if logBodies(routed.Exports["logs/east"])["east-1"] != 1 {
+		t.Fatalf("east export = %v", logBodies(routed.Exports["logs/east"]))
+	}
+	if logBodies(routed.Exports["logs/other"])["west-1"] != 1 || logBodies(routed.Exports["logs/other"])["no-region"] != 1 {
+		t.Fatalf("default export = %v", logBodies(routed.Exports["logs/other"]))
+	}
+	if logBodies(routed.Exports["logs/east"])["west-1"] != 0 || logBodies(routed.Exports["logs/other"])["east-1"] != 0 {
+		t.Fatalf("exports crossed destinations: east=%v other=%v", logBodies(routed.Exports["logs/east"]), logBodies(routed.Exports["logs/other"]))
+	}
+	if !routeNamedForBody(routed.Hits, "east-1", `log.attributes["region"] == "east"`, true) {
+		t.Fatalf("Collector did not identify the east route for east-1:\n%s", routed.Logs)
+	}
+	if !routeNamedForBody(routed.Hits, "west-1", `log.attributes["region"] == "east"`, false) {
+		t.Fatalf("Collector did not identify the unmatched east route for west-1:\n%s", routed.Logs)
+	}
+
+	unmatched := replayPinnedLogsRouting(t, bin.Path, filepath.Join("..", "..", "fixtures", "logs-route-unmatched", "collector.yaml"), filepath.Join("..", "..", "fixtures", "logs-route-unmatched", "capture.json"))
+	if logBodies(unmatched.Exports["logs/east"])["east-1"] != 1 {
+		t.Fatalf("unmatched east export = %v", logBodies(unmatched.Exports["logs/east"]))
+	}
+	if logBodies(unmatched.Exports["logs/east"])["west-1"] != 0 || logBodies(unmatched.Exports["logs/east"])["no-region"] != 0 {
+		t.Fatalf("unmatched logs were exported: %v", logBodies(unmatched.Exports["logs/east"]))
+	}
+
+	filtered := replayPinnedLogsRouting(t, bin.Path, filepath.Join("..", "..", "fixtures", "logs-route-dest-filter", "collector.yaml"), filepath.Join("..", "..", "fixtures", "logs-route-dest-filter", "capture.json"))
+	if logBodies(filtered.Exports["logs/east"])["east-health"] != 0 {
+		t.Fatalf("east-health was exported: %v", logBodies(filtered.Exports["logs/east"]))
+	}
+	if logBodies(filtered.Exports["logs/east"])["east-error"] != 1 {
+		t.Fatalf("east-error export = %v", logBodies(filtered.Exports["logs/east"]))
+	}
+	if logBodies(filtered.Exports["logs/other"])["west-1"] != 1 {
+		t.Fatalf("west-1 export = %v", logBodies(filtered.Exports["logs/other"]))
+	}
+	if !healthConditionNamed(filtered.FilterHits, "east-health", `body == "east-health"`) {
+		t.Fatalf("Collector did not name the destination filter:\n%s", filtered.Logs)
+	}
+
+	identical := replayPinnedLogsRouting(t, bin.Path, filepath.Join("..", "..", "fixtures", "logs-identical-routing", "collector.yaml"), filepath.Join("..", "..", "fixtures", "logs-identical-routing", "capture.json"))
+	if logBodies(identical.Exports["logs/east"])["east-1"] != 2 {
+		t.Fatalf("identical east export = %v", logBodies(identical.Exports["logs/east"]))
+	}
+	matched := matchedRouteContexts(identical.Hits, "east-1")
+	if len(matched) != 2 {
+		t.Fatalf("identical east route contexts = %d", len(matched))
+	}
+	if matched[0] != matched[1] {
+		t.Fatalf("identical east route contexts differed:\n%s\n%s", matched[0], matched[1])
+	}
+
+	resource := replayPinnedLogsRouting(t, bin.Path, filepath.Join("..", "..", "fixtures", "logs-route-resource", "collector.yaml"), filepath.Join("..", "..", "fixtures", "logs-route-resource", "capture.json"))
+	if logBodies(resource.Exports["logs/checkout"])["east-1"] != 1 || logBodies(resource.Exports["logs/checkout"])["west-1"] != 1 || logBodies(resource.Exports["logs/checkout"])["no-region"] != 1 {
+		t.Fatalf("resource export = %v", logBodies(resource.Exports["logs/checkout"]))
+	}
+	if resourceRouteHadLogRecord(resource.Hits) {
+		t.Fatalf("resource route TransformContext included log_record:\n%s", resource.Logs)
+	}
+
+	copied := replayPinnedLogsRouting(t, bin.Path, filepath.Join("..", "..", "fixtures", "logs-route-copy", "collector.yaml"), filepath.Join("..", "..", "fixtures", "logs-route-copy", "capture.json"))
+	if logBodies(copied.Exports["logs/archive"])["payment failed"] != 1 || logBodies(copied.Exports["logs/errors"])["payment failed"] != 1 {
+		t.Fatalf("copy export archive=%v errors=%v", logBodies(copied.Exports["logs/archive"]), logBodies(copied.Exports["logs/errors"]))
+	}
+	if copyRouteHadLogRecord(copied.Hits) {
+		t.Fatalf("copy route() where true included log_record:\n%s", copied.Logs)
+	}
+}
+
+func TestPinnedCollectorLogsMetadataDependsOnHeader(t *testing.T) {
+	bin := requireCollector(t)
+	cfg := filepath.Join("..", "..", "fixtures", "logs-route-metadata", "collector.yaml")
+	capturePath := filepath.Join("..", "..", "fixtures", "logs-route-metadata", "capture.json")
+	withHeader := replayPinnedLogsRoutingHeader(t, bin.Path, cfg, capturePath, "X-Tenant: acme", true)
+	if logBodies(withHeader.Exports["logs/acme"])["east-1"] != 1 || logBodies(withHeader.Exports["logs/other"])["east-1"] != 0 {
+		t.Fatalf("metadata with header exports acme=%v other=%v", logBodies(withHeader.Exports["logs/acme"]), logBodies(withHeader.Exports["logs/other"]))
+	}
+	if metadataRouteHadLogRecord(withHeader.Hits) {
+		t.Fatalf("metadata route TransformContext included log_record:\n%s", withHeader.Logs)
+	}
+	noHeader := replayPinnedLogsRoutingHeader(t, bin.Path, cfg, capturePath, "", true)
+	if logBodies(noHeader.Exports["logs/other"])["east-1"] != 1 || logBodies(noHeader.Exports["logs/acme"])["east-1"] != 0 {
+		t.Fatalf("metadata without header exports acme=%v other=%v", logBodies(noHeader.Exports["logs/acme"]), logBodies(noHeader.Exports["logs/other"]))
 	}
 }
 
@@ -501,6 +744,303 @@ func matchedHealthSpans(hits []map[string]any) map[string]bool {
 		}
 		if span, ok := record["span_id"].(string); ok {
 			out[span] = true
+		}
+	}
+	return out
+}
+
+type pinnedLogsRoutingResult struct {
+	Status     int
+	Exports    map[string][]capture.LogRecord
+	Logs       string
+	Hits       []map[string]any
+	FilterHits []map[string]any
+}
+
+func replayPinnedLogsRouting(t *testing.T, binPath, configPath, capturePath string) pinnedLogsRoutingResult {
+	t.Helper()
+	return replayPinnedLogsRoutingHeader(t, binPath, configPath, capturePath, "", false)
+}
+
+func replayPinnedLogsRoutingHeader(t *testing.T, binPath, configPath, capturePath, header string, includeMetadata bool) pinnedLogsRoutingResult {
+	t.Helper()
+	dir := t.TempDir()
+	port := freeTestPort(t)
+	endpoint := fmt.Sprintf("127.0.0.1:%d", port)
+	cfgPath := filepath.Join(dir, "collector.yaml")
+	cfg, exportPaths, err := rewritePinnedLogsRoutingConfig(configPath, endpoint, dir, includeMetadata)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cfgPath, cfg, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	logPath := filepath.Join(dir, "collector.log")
+	logFile, err := os.Create(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(binPath, "--config", cfgPath)
+	cmd.Stdout = logFile
+	cmd.Stderr = logFile
+	if err := cmd.Start(); err != nil {
+		logFile.Close()
+		t.Fatal(err)
+	}
+	defer func() {
+		if cmd.Process != nil {
+			_ = cmd.Process.Kill()
+			_, _ = cmd.Process.Wait()
+		}
+		_ = logFile.Close()
+	}()
+	if err := waitTestReady(endpoint, logPath, cmd); err != nil {
+		t.Fatal(err)
+	}
+	payload, err := os.ReadFile(capturePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req, err := http.NewRequest(http.MethodPost, "http://"+endpoint+"/v1/logs", bytes.NewReader(payload))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if header != "" {
+		name, value, ok := strings.Cut(header, ":")
+		if !ok {
+			t.Fatalf("header %q is missing a value", header)
+		}
+		req.Header.Set(strings.TrimSpace(name), strings.TrimSpace(value))
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	time.Sleep(500 * time.Millisecond)
+	_ = cmd.Process.Signal(os.Interrupt)
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		_ = cmd.Process.Kill()
+		<-done
+	}
+	cmd.Process = nil
+	_ = logFile.Close()
+	logs, _ := os.ReadFile(logPath)
+	exports := map[string][]capture.LogRecord{}
+	for pipeline, path := range exportPaths {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			if os.IsNotExist(err) {
+				exports[pipeline] = nil
+				continue
+			}
+			t.Fatal(err)
+		}
+		if len(bytes.TrimSpace(raw)) == 0 {
+			exports[pipeline] = nil
+			continue
+		}
+		records, err := capture.LogsInExport(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		exports[pipeline] = records
+	}
+	text := string(logs)
+	return pinnedLogsRoutingResult{
+		Status:     resp.StatusCode,
+		Exports:    exports,
+		Logs:       text,
+		Hits:       routeHits(text),
+		FilterHits: conditionHits(text),
+	}
+}
+
+func rewritePinnedLogsRoutingConfig(path, endpoint, exportDir string, includeMetadata bool) ([]byte, map[string]string, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, nil, err
+	}
+	var root map[string]any
+	if err := yaml.Unmarshal(raw, &root); err != nil {
+		return nil, nil, err
+	}
+	httpCfg := map[string]any{"endpoint": endpoint}
+	if includeMetadata {
+		httpCfg["include_metadata"] = true
+	}
+	root["receivers"] = map[string]any{
+		"otlp": map[string]any{
+			"protocols": map[string]any{
+				"http": httpCfg,
+			},
+		},
+	}
+	service, _ := root["service"].(map[string]any)
+	if service == nil {
+		service = map[string]any{}
+	}
+	pipelines, _ := service["pipelines"].(map[string]any)
+	exporters := map[string]any{}
+	exportPaths := map[string]string{}
+	for name, item := range pipelines {
+		pipe, _ := item.(map[string]any)
+		if pipe == nil {
+			continue
+		}
+		receivers := stringListAny(pipe["receivers"])
+		exps := stringListAny(pipe["exporters"])
+		if containsString(receivers, "otlp") {
+			pipe["receivers"] = []any{"otlp"}
+		}
+		if containsPrefix(exps, "routing") {
+			pipe["exporters"] = keepPrefix(exps, "routing")
+			pipelines[name] = pipe
+			continue
+		}
+		exporterID := "file/" + strings.ReplaceAll(name, "/", "_")
+		exportPath := filepath.Join(exportDir, strings.ReplaceAll(name, "/", "_")+".json")
+		exporters[exporterID] = map[string]any{
+			"path":           exportPath,
+			"flush_interval": "200ms",
+		}
+		exportPaths[name] = exportPath
+		pipe["exporters"] = []any{exporterID}
+		pipelines[name] = pipe
+	}
+	root["exporters"] = exporters
+	service["pipelines"] = pipelines
+	service["telemetry"] = map[string]any{
+		"logs": map[string]any{
+			"level":    "debug",
+			"encoding": "json",
+		},
+	}
+	root["service"] = service
+	out, err := yaml.Marshal(root)
+	return out, exportPaths, err
+}
+
+func routeHits(logs string) []map[string]any {
+	var hits []map[string]any
+	for _, line := range strings.Split(logs, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || line[0] != '{' {
+			continue
+		}
+		var row map[string]any
+		dec := json.NewDecoder(strings.NewReader(line))
+		dec.UseNumber()
+		if err := dec.Decode(&row); err != nil {
+			continue
+		}
+		if row["msg"] == "TransformContext after statement execution" {
+			hits = append(hits, row)
+		}
+	}
+	return hits
+}
+
+func routeNamedForBody(hits []map[string]any, body, condition string, matched bool) bool {
+	statement := "route() where " + condition
+	for _, hit := range hits {
+		if hit["statement"] != statement {
+			continue
+		}
+		if hit["condition matched"] != matched {
+			continue
+		}
+		ctx, _ := hit["TransformContext"].(map[string]any)
+		record, _ := ctx["log_record"].(map[string]any)
+		if record["body"] == body {
+			return true
+		}
+	}
+	return false
+}
+
+func matchedRouteContexts(hits []map[string]any, body string) []string {
+	var out []string
+	for _, hit := range hits {
+		if hit["condition matched"] != true {
+			continue
+		}
+		ctx, _ := hit["TransformContext"].(map[string]any)
+		record, _ := ctx["log_record"].(map[string]any)
+		if record["body"] != body {
+			continue
+		}
+		raw, _ := json.Marshal(record)
+		out = append(out, string(raw))
+	}
+	return out
+}
+
+func resourceRouteHadLogRecord(hits []map[string]any) bool {
+	return routeContextHasLogRecord(hits, `route() where resource.attributes["service.name"] == "checkout"`)
+}
+
+func copyRouteHadLogRecord(hits []map[string]any) bool {
+	return routeContextHasLogRecord(hits, "route() where true")
+}
+
+func metadataRouteHadLogRecord(hits []map[string]any) bool {
+	return routeContextHasLogRecord(hits, `route() where otelcol.client.metadata["x-tenant"][0] == "acme"`)
+}
+
+func routeContextHasLogRecord(hits []map[string]any, statement string) bool {
+	for _, hit := range hits {
+		if hit["statement"] != statement {
+			continue
+		}
+		ctx, _ := hit["TransformContext"].(map[string]any)
+		if _, ok := ctx["log_record"]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+func stringListAny(v any) []string {
+	list, _ := v.([]any)
+	out := make([]string, 0, len(list))
+	for _, item := range list {
+		if s, ok := item.(string); ok {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func containsString(ids []string, want string) bool {
+	for _, id := range ids {
+		if id == want {
+			return true
+		}
+	}
+	return false
+}
+
+func containsPrefix(ids []string, prefix string) bool {
+	for _, id := range ids {
+		if id == prefix || strings.HasPrefix(id, prefix+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+func keepPrefix(ids []string, prefix string) []any {
+	var out []any
+	for _, id := range ids {
+		if id == prefix || strings.HasPrefix(id, prefix+"/") {
+			out = append(out, id)
 		}
 	}
 	return out

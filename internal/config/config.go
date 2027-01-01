@@ -114,15 +114,7 @@ func Load(path string) (*Pipeline, error) {
 
 func loadLogs(root map[string]any, pipelines map[string]any, logs []string, connectors map[string]any, hasConnectors bool) (*Pipeline, error) {
 	if hasConnectors && len(connectors) > 0 {
-		if len(connectors) > 1 {
-			return nil, fmt.Errorf("this version accepts one traces routing connector; found %d connectors", len(connectors))
-		}
-		for id := range connectors {
-			if componentType(id) == "routing" {
-				return nil, fmt.Errorf("logs routing is not covered in this version")
-			}
-		}
-		return nil, fmt.Errorf("connectors are not covered in this version")
+		return loadLogsRouting(root, pipelines, logs, connectors)
 	}
 	if len(logs) > 1 {
 		return nil, fmt.Errorf("this version audits one logs pipeline; found %s", strings.Join(logs, ", "))
@@ -140,7 +132,7 @@ func loadLogs(root map[string]any, pipelines map[string]any, logs []string, conn
 		return nil, fmt.Errorf("fan-out from the input pipeline is not covered in this version")
 	}
 	if containsConnector(exporters) || containsConnector(stringList(pipe["receivers"])) {
-		return nil, fmt.Errorf("logs routing is not covered in this version")
+		return nil, fmt.Errorf("connectors are not covered in this version")
 	}
 	return &Pipeline{Name: name, Signal: SignalLogs, Processors: stringList(pipe["processors"]), Raw: root}, nil
 }
@@ -171,7 +163,7 @@ func (p *Pipeline) IsLogs() bool {
 	return p != nil && p.Signal == SignalLogs
 }
 
-// AllProcessors returns every traces processor this pipeline will replay.
+// AllProcessors returns every processor this pipeline will replay.
 func (p *Pipeline) AllProcessors() []string {
 	if p.Routing == nil {
 		return append([]string(nil), p.Processors...)

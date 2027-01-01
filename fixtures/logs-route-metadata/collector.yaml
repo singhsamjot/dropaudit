@@ -1,0 +1,28 @@
+receivers:
+  otlp:
+    protocols:
+      http:
+        endpoint: 127.0.0.1:4318
+
+connectors:
+  routing:
+    default_pipelines: [logs/other]
+    table:
+      - condition: otelcol.client.metadata["x-tenant"][0] == "acme"
+        pipelines: [logs/acme]
+
+exporters:
+  debug:
+    verbosity: basic
+
+service:
+  pipelines:
+    logs/in:
+      receivers: [otlp]
+      exporters: [routing]
+    logs/acme:
+      receivers: [routing]
+      exporters: [debug]
+    logs/other:
+      receivers: [routing]
+      exporters: [debug]

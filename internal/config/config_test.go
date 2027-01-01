@@ -392,25 +392,6 @@ service:
 			want: "one logs pipeline",
 		},
 		{
-			name: "logs-routing",
-			body: `
-connectors:
-  routing:
-    table:
-      - condition: log.attributes["region"] == "east"
-        pipelines: [logs/east]
-service:
-  pipelines:
-    logs/in:
-      receivers: [otlp]
-      exporters: [routing]
-    logs/east:
-      receivers: [routing]
-      exporters: [debug]
-`,
-			want: "logs routing",
-		},
-		{
 			name: "mixed",
 			body: `
 service:
@@ -473,6 +454,118 @@ service:
 			_, err := Load(path)
 			if err == nil {
 				t.Fatal("expected config to be refused")
+			}
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("error = %v, want %q", err, tc.want)
+			}
+		})
+	}
+}
+
+func TestAcceptsOneLogsRoutingConnector(t *testing.T) {
+	pipe, err := Load(filepath.Join("..", "..", "fixtures", "logs-routing", "collector.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !pipe.IsLogs() || pipe.Routing == nil || pipe.Routing.Connector != "routing" {
+		t.Fatalf("pipeline = %+v routing = %+v", pipe, pipe.Routing)
+	}
+	if pipe.Routing.Input != "logs/in" {
+		t.Fatalf("input = %s", pipe.Routing.Input)
+	}
+	if len(pipe.Routing.Destinations) != 2 {
+		t.Fatalf("destinations = %+v", pipe.Routing.Destinations)
+	}
+	dir := t.TempDir()
+	out, paths, err := pipe.ReplayRouting(0, pipe.Routing.FullDestCounts(), "127.0.0.1:4318", dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(out)
+	if !strings.Contains(text, "routing") {
+		t.Fatalf("replay dropped the routing connector:\n%s", text)
+	}
+	if strings.Contains(text, "verbosity: basic") || strings.Contains(text, "exporters: [debug]") {
+		t.Fatalf("replay kept the original exporter:\n%s", text)
+	}
+	if paths["logs/east"] == "" || paths["logs/other"] == "" {
+		t.Fatalf("export paths = %v", paths)
+	}
+}
+
+func TestRejectsUnsupportedLogsRoutingShapes(t *testing.T) {
+	cases := []struct {
+		name string
+		path string
+		body string
+		want string
+	}{
+		{
+			name: "copy",
+			path: filepath.Join("..", "..", "fixtures", "logs-route-copy", "collector.yaml"),
+			want: "logs action: copy",
+		},
+		{
+			name: "metadata",
+			path: filepath.Join("..", "..", "fixtures", "logs-route-metadata", "collector.yaml"),
+			want: "request metadata",
+		},
+		{
+			name: "second-routing",
+			body: `
+connectors:
+  routing:
+    table:
+      - condition: log.attributes["region"] == "east"
+        pipelines: [logs/east]
+  routing/again:
+    table:
+      - condition: log.attributes["region"] == "west"
+        pipelines: [logs/west]
+service:
+  pipelines:
+    logs/in:
+      receivers: [otlp]
+      exporters: [routing]
+    logs/east:
+      receivers: [routing]
+      exporters: [debug]
+`,
+			want: "one logs routing connector",
+		},
+		{
+			name: "fan-out",
+			body: `
+connectors:
+  routing:
+    table:
+      - condition: log.attributes["region"] == "east"
+        pipelines: [logs/east]
+service:
+  pipelines:
+    logs/in:
+      receivers: [otlp]
+      exporters: [routing, debug]
+    logs/east:
+      receivers: [routing]
+      exporters: [debug]
+`,
+			want: "routing connector",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			path := tc.path
+			if path == "" {
+				dir := t.TempDir()
+				path = filepath.Join(dir, "collector.yaml")
+				if err := os.WriteFile(path, []byte(tc.body), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			_, err := Load(path)
+			if err == nil {
+				t.Fatal("expected logs routing shape to be refused")
 			}
 			if !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("error = %v, want %q", err, tc.want)

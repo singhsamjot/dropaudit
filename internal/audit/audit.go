@@ -51,17 +51,18 @@ type SpanResult struct {
 
 // LogResult is the audit answer for one log record.
 type LogResult struct {
-	Body              string `json:"body,omitempty"`
-	TimeUnixNano      string `json:"timeUnixNano,omitempty"`
-	TraceID           string `json:"traceId,omitempty"`
-	SpanID            string `json:"spanId,omitempty"`
-	Result            string `json:"result"`
-	Processor         string `json:"processor,omitempty"`
-	Cause             string `json:"cause,omitempty"`
-	Condition         string `json:"condition,omitempty"`
-	Policy            string `json:"policy,omitempty"`
-	Detail            string `json:"detail,omitempty"`
-	Indistinguishable bool   `json:"indistinguishable,omitempty"`
+	Body              string       `json:"body,omitempty"`
+	TimeUnixNano      string       `json:"timeUnixNano,omitempty"`
+	TraceID           string       `json:"traceId,omitempty"`
+	SpanID            string       `json:"spanId,omitempty"`
+	Result            string       `json:"result"`
+	Processor         string       `json:"processor,omitempty"`
+	Cause             string       `json:"cause,omitempty"`
+	Condition         string       `json:"condition,omitempty"`
+	Policy            string       `json:"policy,omitempty"`
+	Detail            string       `json:"detail,omitempty"`
+	Indistinguishable bool         `json:"indistinguishable,omitempty"`
+	Destinations      []DestResult `json:"destinations,omitempty"`
 }
 
 // Report is the full command output.
@@ -118,6 +119,9 @@ func Run(ctx context.Context, opt Options) (*Report, error) {
 		payloads[i] = doc
 	}
 	if pipe.IsLogs() {
+		if pipe.Routing != nil {
+			return runLogsRouting(ctx, opt, pipe, payloads, got.Logs)
+		}
 		return runLogs(ctx, opt, pipe, payloads, got.Logs)
 	}
 	if pipe.Routing != nil {

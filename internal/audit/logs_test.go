@@ -49,6 +49,40 @@ func TestScanDoesNotInventARouteCondition(t *testing.T) {
 	}
 }
 
+func TestScanNamesLogsRouteByIdentityNotSpanID(t *testing.T) {
+	logs := `{"msg":"TransformContext after statement execution","statement":"route() where log.attributes[\"region\"] == \"east\"","condition matched":true,"otelcol.component.id":"routing","otelcol.component.kind":"connector","TransformContext":{"resource":{"attributes":{"service.name":"checkout"}},"scope":{"name":"dropaudit.fixture","version":""},"log_record":{"attributes":{"region":"east"},"body":"east-1","span_id":"0000000000000000","time_unix_nano":1700000000000000000,"trace_id":"00000000000000000000000000000000"}}}
+{"msg":"TransformContext after statement execution","statement":"route() where log.attributes[\"region\"] == \"east\"","condition matched":false,"otelcol.component.id":"routing","otelcol.component.kind":"connector","TransformContext":{"resource":{"attributes":{"service.name":"checkout"}},"scope":{"name":"dropaudit.fixture","version":""},"log_record":{"body":"no-region","span_id":"0000000000000000","time_unix_nano":1700000000000200000,"trace_id":"00000000000000000000000000000000"}}}`
+	scan := scanLogs(logs)
+	east := captureIdentity(t, `{"resourceLogs":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"checkout"}}]},"scopeLogs":[{"scope":{"name":"dropaudit.fixture"},"logRecords":[{"timeUnixNano":"1700000000000000000","body":{"stringValue":"east-1"},"attributes":[{"key":"region","value":{"stringValue":"east"}}]}]}]}]}`)
+	unmatched := captureIdentity(t, `{"resourceLogs":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"checkout"}}]},"scopeLogs":[{"scope":{"name":"dropaudit.fixture"},"logRecords":[{"timeUnixNano":"1700000000000200000","body":{"stringValue":"no-region"}}]}]}]}`)
+	if got := matchingLogRouteCondition(scan, "routing", east); got != `log.attributes["region"] == "east"` {
+		t.Fatalf("east condition = %q identity=%s hits=%+v", got, east, scan.Routes)
+	}
+	if got := matchingLogRouteCondition(scan, "routing", unmatched); got != `log.attributes["region"] == "east"` {
+		t.Fatalf("unmatched condition = %q identity=%s hits=%+v", got, unmatched, scan.Routes)
+	}
+	if matchingLogRouteCondition(scan, "routing", "") != "" {
+		t.Fatal("a route without a log_record identity was named")
+	}
+	for _, hit := range scan.Routes {
+		if hit.SpanID != "0000000000000000" && hit.SpanID != "" {
+			t.Fatalf("route hit invented a span id: %+v", hit)
+		}
+		if hit.LogIdentity == "" {
+			t.Fatalf("route hit had no log identity: %+v", hit)
+		}
+	}
+}
+
+func TestScanDoesNotNameAResourceRouteAsOneLogRecord(t *testing.T) {
+	logs := `{"msg":"TransformContext after statement execution","statement":"route() where resource.attributes[\"service.name\"] == \"checkout\"","condition matched":true,"otelcol.component.id":"routing","otelcol.component.kind":"connector","TransformContext":{"cache":{},"resource":{"attributes":{"service.name":"checkout"}}}}`
+	scan := scanLogs(logs)
+	east := captureIdentity(t, `{"resourceLogs":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"checkout"}}]},"scopeLogs":[{"scope":{"name":"dropaudit.fixture"},"logRecords":[{"timeUnixNano":"1700000000000000000","body":{"stringValue":"east-1"},"attributes":[{"key":"region","value":{"stringValue":"east"}}]}]}]}]}`)
+	if matchingLogRouteCondition(scan, "routing", east) != "" {
+		t.Fatal("resource route was named as identifying one log record")
+	}
+}
+
 func TestScanNamesMatchedLogFilterCondition(t *testing.T) {
 	logs := `{"msg":"condition evaluation result","condition":"attributes[\"http.route\"] == \"/health\"","match":true,"otelcol.component.id":"filter/health","TransformContext":{"resource":{"attributes":{"service.name":"checkout"}},"scope":{"name":"dropaudit.fixture","version":""},"log_record":{"attributes":{"http.route":"/health"},"body":"health check","span_id":"0000000000000000","time_unix_nano":1700000000000000000,"trace_id":"00000000000000000000000000000000"}}}
 {"msg":"condition evaluation result","condition":"attributes[\"http.route\"] == \"/health\"","match":false,"otelcol.component.id":"filter/health","TransformContext":{"resource":{"attributes":{"service.name":"checkout"}},"scope":{"name":"dropaudit.fixture","version":""},"log_record":{"attributes":{"http.route":"/cart"},"body":"cart ok","span_id":"0000000000000000","time_unix_nano":1700000000000000001,"trace_id":"00000000000000000000000000000000"}}}`

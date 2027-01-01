@@ -1,0 +1,34 @@
+receivers:
+  otlp:
+    protocols:
+      http:
+        endpoint: 127.0.0.1:4318
+
+connectors:
+  routing:
+    default_pipelines: [logs/other]
+    table:
+      - condition: "true"
+        action: copy
+        pipelines: [logs/archive]
+      - condition: log.body == "payment failed"
+        pipelines: [logs/errors]
+
+exporters:
+  debug:
+    verbosity: basic
+
+service:
+  pipelines:
+    logs/in:
+      receivers: [otlp]
+      exporters: [routing]
+    logs/archive:
+      receivers: [routing]
+      exporters: [debug]
+    logs/errors:
+      receivers: [routing]
+      exporters: [debug]
+    logs/other:
+      receivers: [routing]
+      exporters: [debug]

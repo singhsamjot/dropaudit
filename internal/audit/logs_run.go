@@ -176,6 +176,240 @@ func countIdentity(records []capture.LogRecord, identity string) int {
 	return n
 }
 
+func runLogsRouting(ctx context.Context, opt Options, pipe *config.Pipeline, payloads [][]byte, records []capture.LogRecord) (*Report, error) {
+	if len(opt.SpanIDs) > 0 {
+		return nil, fmt.Errorf("a log record has no span-id equivalent; --span-id applies to a traces audit")
+	}
+	full, err := collector.ReplayRouting(ctx, opt.Collector, pipe, collector.RoutingPlan{
+		InputCount: len(pipe.Routing.InputProcessors),
+		DestCount:  pipe.Routing.FullDestCounts(),
+	}, payloads)
+	if err != nil {
+		return nil, err
+	}
+	fullScan := scanLogs(full.Logs)
+	if refusedMemory(full) {
+		fullScan.MemoryPressure = true
+	}
+
+	inputPipe := &config.Pipeline{Name: pipe.Routing.Input, Signal: config.SignalLogs, Processors: pipe.Routing.InputProcessors, Raw: pipe.Raw}
+	inputPrefix := make([]map[string]int, len(pipe.Routing.InputProcessors)+1)
+	routed, err := collector.ReplayRouting(ctx, opt.Collector, pipe, collector.RoutingPlan{
+		InputCount: len(pipe.Routing.InputProcessors),
+		DestCount:  pipe.Routing.ZeroDestCounts(),
+	}, payloads)
+	if err != nil {
+		return nil, fmt.Errorf("replay routing without destination processors: %w", err)
+	}
+
+	needInput := false
+	groups := groupLogs(records)
+	for _, record := range records {
+		if exportedLogCount(full, record.Identity) < groups[record.Identity].Count {
+			needInput = true
+			break
+		}
+	}
+	if needInput {
+		for n := 0; n <= len(pipe.Routing.InputProcessors); n++ {
+			run, err := collector.Replay(ctx, opt.Collector, inputPipe, n, payloads)
+			if err != nil {
+				return nil, fmt.Errorf("replay input with %d processors: %w", n, err)
+			}
+			inputPrefix[n] = countLogs(run.ExportedLogs)
+		}
+	}
+
+	destPrefix := map[string][]map[string]int{}
+	for _, dest := range pipe.Routing.Destinations {
+		if !destDroppedReceivedLogs(records, dest.Name, routed, full) {
+			continue
+		}
+		prefix := make([]map[string]int, len(dest.Processors)+1)
+		prefix[0] = countLogs(pipelineLogExport(routed, dest.Name))
+		prefix[len(dest.Processors)] = countLogs(pipelineLogExport(full, dest.Name))
+		for n := 1; n < len(dest.Processors); n++ {
+			counts := pipe.Routing.FullDestCounts()
+			counts[dest.Name] = n
+			run, err := collector.ReplayRouting(ctx, opt.Collector, pipe, collector.RoutingPlan{
+				InputCount: len(pipe.Routing.InputProcessors),
+				DestCount:  counts,
+			}, payloads)
+			if err != nil {
+				return nil, fmt.Errorf("replay %s with %d processors: %w", dest.Name, n, err)
+			}
+			prefix[n] = countLogs(pipelineLogExport(run, dest.Name))
+		}
+		destPrefix[dest.Name] = prefix
+	}
+
+	report := &Report{Collector: opt.Collector.Version, Logs: []LogResult{}, signal: config.SignalLogs}
+	for _, record := range records {
+		report.Logs = append(report.Logs, attributeLogRouting(record, groups[record.Identity], pipe, inputPipe, inputPrefix, routed, destPrefix, full, fullScan))
+	}
+	return report, nil
+}
+
+func destDroppedReceivedLogs(records []capture.LogRecord, destName string, routed, full *collector.Result) bool {
+	received := countLogs(pipelineLogExport(routed, destName))
+	exported := countLogs(pipelineLogExport(full, destName))
+	for _, record := range records {
+		if received[record.Identity] > exported[record.Identity] {
+			return true
+		}
+	}
+	return false
+}
+
+func attributeLogRouting(record capture.LogRecord, group logGroup, pipe, inputPipe *config.Pipeline, inputPrefix []map[string]int, routed *collector.Result, destPrefix map[string][]map[string]int, full *collector.Result, scan logScan) LogResult {
+	if processor := droppingLogProcessor(record.Identity, inputPipe, inputPrefix); processor != "" {
+		return attributeLog(record, group, inputPipe, inputPrefix, full, scan)
+	}
+	destNames := receivingLogPipelines(record, pipe.Routing, routed)
+	if len(destNames) == 0 {
+		if exportedLogCount(full, record.Identity) >= group.Count {
+			out := LogResult{
+				Body:              record.Body,
+				TimeUnixNano:      record.TimeUnixNano,
+				TraceID:           record.TraceID,
+				SpanID:            record.SpanID,
+				Result:            ResultExported,
+				Indistinguishable: group.Count > 1,
+			}
+			if out.Indistinguishable {
+				out.Detail = indistinguishableDetail()
+			}
+			return out
+		}
+		out := LogResult{
+			Body:              record.Body,
+			TimeUnixNano:      record.TimeUnixNano,
+			TraceID:           record.TraceID,
+			SpanID:            record.SpanID,
+			Result:            ResultDropped,
+			Processor:         pipe.Routing.Connector,
+			Cause:             CauseUnknown,
+			Detail:            withIndistinguishable(group.Count > 1, "unknown"),
+			Indistinguishable: group.Count > 1,
+		}
+		if cond := matchingLogRouteCondition(scan, pipe.Routing.Connector, record.Identity); cond != "" {
+			out.Cause = CauseRouting
+			out.Condition = cond
+			out.Detail = withIndistinguishable(out.Indistinguishable, cond)
+		}
+		if scan.MemoryPressure || refusedMemory(full) {
+			out.Processor = memoryProcessor(pipe)
+			out.Cause = CausePressure
+			out.Detail = withIndistinguishable(out.Indistinguishable, "pressure")
+			out.Condition = ""
+		}
+		return out
+	}
+
+	out := LogResult{
+		Body:              record.Body,
+		TimeUnixNano:      record.TimeUnixNano,
+		TraceID:           record.TraceID,
+		SpanID:            record.SpanID,
+		Indistinguishable: group.Count > 1,
+	}
+	exported := 0
+	dropped := 0
+	var lastDrop DestResult
+	for _, destName := range destNames {
+		destResult := DestResult{Pipeline: destName, Result: ResultExported}
+		if countLogs(pipelineLogExport(full, destName))[record.Identity] >= group.Count {
+			exported++
+			out.Destinations = append(out.Destinations, destResult)
+			continue
+		}
+		if countLogs(pipelineLogExport(full, destName))[record.Identity] > 0 {
+			dropped++
+			destResult = DestResult{
+				Pipeline: destName,
+				Result:   ResultPartial,
+				Detail:   indistinguishableDetail(),
+			}
+			lastDrop = destResult
+			out.Destinations = append(out.Destinations, destResult)
+			continue
+		}
+		dropped++
+		dest, _ := pipe.Routing.DestByName(destName)
+		destPipe := &config.Pipeline{Name: dest.Name, Signal: config.SignalLogs, Processors: dest.Processors, Raw: pipe.Raw}
+		attr := attributeLog(record, group, destPipe, destPrefix[dest.Name], full, scan)
+		destResult = DestResult{
+			Pipeline:  destName,
+			Result:    ResultDropped,
+			Processor: attr.Processor,
+			Cause:     attr.Cause,
+			Condition: attr.Condition,
+			Policy:    attr.Policy,
+			Detail:    attr.Detail,
+		}
+		lastDrop = destResult
+		out.Destinations = append(out.Destinations, destResult)
+	}
+	switch {
+	case exported > 0 && dropped == 0:
+		out.Result = ResultExported
+		if out.Indistinguishable {
+			out.Detail = indistinguishableDetail()
+		}
+	case exported == 0 && dropped > 0:
+		out.Result = lastDrop.Result
+		if out.Result == "" {
+			out.Result = ResultDropped
+		}
+		out.Processor = lastDrop.Processor
+		out.Cause = lastDrop.Cause
+		out.Condition = lastDrop.Condition
+		out.Policy = lastDrop.Policy
+		out.Detail = lastDrop.Detail
+		if out.Indistinguishable && out.Detail == "" {
+			out.Detail = indistinguishableDetail()
+		}
+	default:
+		out.Result = ResultPartial
+		out.Detail = withIndistinguishable(out.Indistinguishable, "a destination exported this log record and another destination dropped it")
+	}
+	return out
+}
+
+func receivingLogPipelines(record capture.LogRecord, routing *config.Routing, routed *collector.Result) []string {
+	if routed == nil || routing == nil {
+		return nil
+	}
+	var names []string
+	for _, dest := range routing.Destinations {
+		if countLogs(pipelineLogExport(routed, dest.Name))[record.Identity] > 0 {
+			names = append(names, dest.Name)
+		}
+	}
+	return names
+}
+
+func pipelineLogExport(run *collector.Result, name string) []capture.LogRecord {
+	if run == nil || run.ExportedLogsByPipeline == nil {
+		return nil
+	}
+	return run.ExportedLogsByPipeline[name]
+}
+
+func exportedLogCount(run *collector.Result, identity string) int {
+	if run == nil {
+		return 0
+	}
+	if run.ExportedLogsByPipeline != nil {
+		n := 0
+		for _, records := range run.ExportedLogsByPipeline {
+			n += countLogs(records)[identity]
+		}
+		return n
+	}
+	return countLogs(run.ExportedLogs)[identity]
+}
+
 func indistinguishableDetail() string {
 	return "these log records cannot be told apart"
 }
