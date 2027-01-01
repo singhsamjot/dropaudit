@@ -1149,6 +1149,176 @@ func TestSpanPruningThenCheckoutFilterNamesTheFilter(t *testing.T) {
 	}
 }
 
+func TestSpanPruningTwoGroupsKeepsTheParentAndDoesNotRewriteCollapsedLeaves(t *testing.T) {
+	report := runFixture(t, "span-pruning-two-groups", nil)
+	got := bySpan(report)
+	parent := got["1111111111111111"]
+	if parent.Result != ResultExported {
+		t.Fatalf("parent span = %+v", parent)
+	}
+	for _, id := range twoGroupLeafIDs() {
+		leaf := got[id]
+		if leaf.Result != ResultDropped || leaf.Processor != "span_pruning" {
+			t.Fatalf("collapsed leaf %s = %+v", id, leaf)
+		}
+		if leaf.Detail != collapsedSpanDetail() {
+			t.Fatalf("collapsed leaf %s detail = %q", id, leaf.Detail)
+		}
+		if leaf.Result == ResultRewritten {
+			t.Fatalf("collapsed leaf %s was reported as rewritten", id)
+		}
+		if strings.Contains(leaf.Detail, "span=") {
+			t.Fatalf("collapsed leaf %s invented a span id: %+v", id, leaf)
+		}
+	}
+}
+
+func TestSpanPruningTwoGroupsCollapsedLeafSpanIDExplainsTheCaptureSpan(t *testing.T) {
+	report := runFixture(t, "span-pruning-two-groups", []string{"0000000000000002"})
+	if len(report.Spans) != 1 {
+		t.Fatalf("spans = %+v", report.Spans)
+	}
+	got := report.Spans[0]
+	if got.Result != ResultDropped || got.Processor != "span_pruning" {
+		t.Fatalf("collapsed leaf = %+v", got)
+	}
+	if got.Detail != collapsedSpanDetail() {
+		t.Fatalf("collapsed leaf detail = %q", got.Detail)
+	}
+}
+
+func TestSpanPruningTwoGroupsSummarySpanIDStaysNotInCapture(t *testing.T) {
+	bin := requireCollector(t)
+	root := filepath.Join("..", "..", "fixtures", "span-pruning-two-groups")
+	pipe, err := config.Load(filepath.Join(root, "collector.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	captureFile, err := capture.LoadCapture(filepath.Join(root, "capture.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	payloads := make([][]byte, len(captureFile.Docs))
+	for i, doc := range captureFile.Docs {
+		payloads[i] = doc
+	}
+	full, err := collector.Replay(context.Background(), bin, pipe, len(pipe.Processors), payloads)
+	if err != nil {
+		t.Fatal(err)
+	}
+	original := map[string]bool{}
+	for _, id := range twoGroupLeafIDs() {
+		original[id] = true
+	}
+	var summaryIDs []string
+	for _, span := range full.ExportedSpans {
+		if span.Name == "SELECT" {
+			if original[span.SpanID] {
+				t.Fatalf("original SELECT span id stayed in the export: %+v", span)
+			}
+			summaryIDs = append(summaryIDs, span.SpanID)
+		}
+	}
+	if len(summaryIDs) != 2 {
+		t.Fatalf("this Collector exported %d summary SELECT spans, want 2", len(summaryIDs))
+	}
+	for _, summaryID := range summaryIDs {
+		report := runFixture(t, "span-pruning-two-groups", []string{summaryID})
+		if len(report.Spans) != 1 {
+			t.Fatalf("spans = %+v", report.Spans)
+		}
+		if report.Spans[0].Result != ResultNotInCapture {
+			t.Fatalf("summary span id = %+v", report.Spans[0])
+		}
+	}
+}
+
+func TestSpanPruningTwoGroupsThenSelect1FilterNamesTheFilterForThatGroup(t *testing.T) {
+	report := runFixture(t, "span-pruning-two-groups-filter-select1", nil)
+	got := bySpan(report)
+	parent := got["1111111111111111"]
+	if parent.Result != ResultExported {
+		t.Fatalf("parent span = %+v", parent)
+	}
+	for _, id := range []string{"0000000000000002", "0000000000000003", "0000000000000004", "0000000000000005", "0000000000000006"} {
+		leaf := got[id]
+		if leaf.Result != ResultDropped || leaf.Processor != "filter/select1" {
+			t.Fatalf("SELECT 1 leaf %s = %+v", id, leaf)
+		}
+		if leaf.Cause != CauseFilter {
+			t.Fatalf("SELECT 1 leaf %s cause = %q", id, leaf.Cause)
+		}
+		if leaf.Condition != `attributes["db.statement"] == "SELECT 1"` {
+			t.Fatalf("SELECT 1 leaf %s condition = %q", id, leaf.Condition)
+		}
+	}
+	for _, id := range []string{"0000000000000014", "0000000000000015", "0000000000000016", "0000000000000017", "0000000000000018"} {
+		leaf := got[id]
+		if leaf.Result != ResultDropped || leaf.Processor != "span_pruning" {
+			t.Fatalf("SELECT 2 leaf %s = %+v", id, leaf)
+		}
+		if leaf.Detail != collapsedSpanDetail() {
+			t.Fatalf("SELECT 2 leaf %s detail = %q", id, leaf.Detail)
+		}
+	}
+}
+
+func TestSpanPruningTwoGroupsThenSelectFilterNamesTheFilter(t *testing.T) {
+	report := runFixture(t, "span-pruning-two-groups-filter-select", nil)
+	got := bySpan(report)
+	parent := got["1111111111111111"]
+	if parent.Result != ResultExported {
+		t.Fatalf("parent span = %+v", parent)
+	}
+	for _, id := range twoGroupLeafIDs() {
+		leaf := got[id]
+		if leaf.Result != ResultDropped || leaf.Processor != "filter/select" {
+			t.Fatalf("collapsed leaf %s = %+v", id, leaf)
+		}
+		if leaf.Cause != CauseFilter {
+			t.Fatalf("collapsed leaf %s cause = %q", id, leaf.Cause)
+		}
+		if leaf.Condition != `name == "SELECT"` {
+			t.Fatalf("collapsed leaf %s condition = %q", id, leaf.Condition)
+		}
+		if leaf.Processor == "span_pruning" && leaf.Cause == CauseUnknown {
+			t.Fatalf("collapsed leaf %s stayed named span_pruning with cause unknown: %+v", id, leaf)
+		}
+	}
+}
+
+func TestSpanPruningTwoParentsKeepsBothParentsAndDoesNotRewriteCollapsedLeaves(t *testing.T) {
+	report := runFixture(t, "span-pruning-two-parents", nil)
+	got := bySpan(report)
+	checkout := got["aaaaaaaaaaaaaaaa"]
+	if checkout.Result != ResultExported {
+		t.Fatalf("checkout parent = %+v", checkout)
+	}
+	cart := got["cccccccccccccccc"]
+	if cart.Result != ResultExported {
+		t.Fatalf("cart parent = %+v", cart)
+	}
+	for _, id := range twoGroupLeafIDs() {
+		leaf := got[id]
+		if leaf.Result != ResultDropped || leaf.Processor != "span_pruning" {
+			t.Fatalf("collapsed leaf %s = %+v", id, leaf)
+		}
+		if leaf.Detail != collapsedSpanDetail() {
+			t.Fatalf("collapsed leaf %s detail = %q", id, leaf.Detail)
+		}
+		if leaf.Result == ResultRewritten {
+			t.Fatalf("collapsed leaf %s was reported as rewritten", id)
+		}
+	}
+}
+
+func twoGroupLeafIDs() []string {
+	return []string{
+		"0000000000000002", "0000000000000003", "0000000000000004", "0000000000000005", "0000000000000006",
+		"0000000000000014", "0000000000000015", "0000000000000016", "0000000000000017", "0000000000000018",
+	}
+}
+
 func TestSpanPruningBelowThresholdKeepsOriginalLeavesExported(t *testing.T) {
 	report := runFixture(t, "span-pruning-below-threshold", nil)
 	got := bySpan(report)

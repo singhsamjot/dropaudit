@@ -129,64 +129,106 @@ func followCollapsedSpans(fates *[]spanFate, next []capture.Span, used, matched 
 
 // collapsedSummaryIndex finds the summary span this prefix exported for a
 // collapsed leaf. span_pruning mints a new summary span id on each replay, so
-// later prefixes are followed by the trace and name this Collector exported,
-// not by a span id from an earlier prefix.
+// later prefixes are followed by the parent and the attributes that summary
+// kept, not by a span id from an earlier prefix.
 func collapsedSummaryIndex(next []capture.Span, current capture.Span) int {
-	if current.TraceID == "" || current.Name == "" {
+	return matchingSummaryIndex(next, current)
+}
+
+// collapseSpanGroups records a many-to-one replacement observed in this prefix
+// export. Similar leaf spans that left, plus a summary span this export carried
+// for that parent and the attributes that summary kept, are a collapse. Two
+// summaries with the same name stay two groups. The command does not
+// reimplement the prune and does not invent a span id.
+func collapseSpanGroups(gone, born []capture.Span) map[int]int {
+	out := map[int]int{}
+	if len(gone) < 2 || len(born) == 0 {
+		return out
+	}
+	groups := map[int][]int{}
+	for gi, leaf := range gone {
+		bi := matchingSummaryIndex(born, leaf)
+		if bi < 0 {
+			continue
+		}
+		groups[bi] = append(groups[bi], gi)
+	}
+	for bi, goneIdx := range groups {
+		if len(goneIdx) < 2 {
+			continue
+		}
+		for _, gi := range goneIdx {
+			out[gi] = bi
+		}
+	}
+	return out
+}
+
+func matchingSummaryIndex(candidates []capture.Span, span capture.Span) int {
+	if span.TraceID == "" || span.Name == "" {
 		return -1
 	}
+	preferSummary := false
+	for _, candidate := range candidates {
+		if isSummarySpan(candidate) {
+			preferSummary = true
+			break
+		}
+	}
 	found := -1
-	for j, span := range next {
-		if span.TraceID != current.TraceID || span.Name != current.Name {
+	for j, candidate := range candidates {
+		if preferSummary && !isSummarySpan(candidate) {
+			continue
+		}
+		if !summaryMatchesCollapsedSpan(span, candidate) {
 			continue
 		}
 		if found >= 0 {
-			return found
+			return -1
 		}
 		found = j
 	}
 	return found
 }
 
-// collapseSpanGroups records a many-to-one replacement observed in this prefix
-// export. Similar leaf spans that left, plus one summary span with the same
-// trace and name, are a collapse. The command does not reimplement the prune
-// and does not invent a span id.
-func collapseSpanGroups(gone, born []capture.Span) map[int]int {
-	out := map[int]int{}
-	if len(gone) < 2 || len(born) == 0 {
-		return out
+func isSummarySpan(span capture.Span) bool {
+	if span.Attributes == nil {
+		return false
 	}
-	type groupKey struct {
-		trace string
-		name  string
+	return span.Attributes["aggregation.is_summary"] == "true"
+}
+
+func summaryMatchesCollapsedSpan(span, candidate capture.Span) bool {
+	if candidate.TraceID != span.TraceID || candidate.Name != span.Name {
+		return false
 	}
-	goneGroups := map[groupKey][]int{}
-	bornGroups := map[groupKey][]int{}
-	for i, span := range gone {
-		if span.TraceID == "" || span.Name == "" {
+	if span.ParentSpanID != "" && candidate.ParentSpanID != "" && span.ParentSpanID != candidate.ParentSpanID {
+		return false
+	}
+	return keptAttributesMatch(span, candidate)
+}
+
+func keptAttributesMatch(span, candidate capture.Span) bool {
+	if len(span.Attributes) == 0 || len(candidate.Attributes) == 0 {
+		return true
+	}
+	for key, value := range span.Attributes {
+		if strings.HasPrefix(key, "aggregation.") {
 			continue
 		}
-		k := groupKey{span.TraceID, span.Name}
-		goneGroups[k] = append(goneGroups[k], i)
+		if other, ok := candidate.Attributes[key]; ok && other != value {
+			return false
+		}
 	}
-	for i, span := range born {
-		if span.TraceID == "" || span.Name == "" {
+	for key, value := range candidate.Attributes {
+		if strings.HasPrefix(key, "aggregation.") {
 			continue
 		}
-		k := groupKey{span.TraceID, span.Name}
-		bornGroups[k] = append(bornGroups[k], i)
-	}
-	for k, goneIdx := range goneGroups {
-		bornIdx := bornGroups[k]
-		if len(goneIdx) < 2 || len(bornIdx) != 1 {
-			continue
-		}
-		for _, gi := range goneIdx {
-			out[gi] = bornIdx[0]
+		if other, ok := span.Attributes[key]; ok && other != value {
+			return false
 		}
 	}
-	return out
+	return true
 }
 
 func pairCapturePrefix(fates *[]spanFate, start []capture.Span, used, matched []bool, requireName bool) {

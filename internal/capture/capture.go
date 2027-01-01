@@ -11,11 +11,13 @@ import (
 	"strings"
 )
 
-// Span is one span found in an OTLP JSON capture.
+// Span is one span found in an OTLP JSON capture or Collector export.
 type Span struct {
-	TraceID string
-	SpanID  string
-	Name    string
+	TraceID      string
+	SpanID       string
+	ParentSpanID string
+	Name         string
+	Attributes   map[string]string
 }
 
 // Load reads a single OTLP JSON export or newline-delimited exports.
@@ -205,10 +207,16 @@ func spansIn(doc []byte) ([]Span, error) {
 				if traceID == "" || spanID == "" {
 					return nil, fmt.Errorf("span is missing trace id or span id")
 				}
+				parentID, err := normalizeID(firstString(span, "parentSpanId", "parent_span_id"))
+				if err != nil {
+					return nil, fmt.Errorf("parent span id: %w", err)
+				}
 				out = append(out, Span{
-					TraceID: traceID,
-					SpanID:  spanID,
-					Name:    firstString(span, "name"),
+					TraceID:      traceID,
+					SpanID:       spanID,
+					ParentSpanID: parentID,
+					Name:         firstString(span, "name"),
+					Attributes:   attributesFromList(span["attributes"]),
 				})
 			}
 		}
