@@ -19,6 +19,8 @@ type Span struct {
 }
 
 // Load reads a single OTLP JSON export or newline-delimited exports.
+// Duplicate span identities are kept. A capture can already carry two spans
+// that share trace_id and span_id.
 func Load(path string) ([]json.RawMessage, []Span, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
@@ -29,20 +31,12 @@ func Load(path string) ([]json.RawMessage, []Span, error) {
 		return nil, nil, err
 	}
 	var spans []Span
-	seen := map[string]struct{}{}
 	for i, doc := range docs {
 		found, err := spansIn(doc)
 		if err != nil {
 			return nil, nil, fmt.Errorf("capture document %d: %w", i+1, err)
 		}
-		for _, span := range found {
-			key := span.TraceID + "/" + span.SpanID
-			if _, ok := seen[key]; ok {
-				continue
-			}
-			seen[key] = struct{}{}
-			spans = append(spans, span)
-		}
+		spans = append(spans, found...)
 	}
 	return docs, spans, nil
 }

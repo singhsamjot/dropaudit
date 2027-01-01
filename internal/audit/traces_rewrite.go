@@ -25,16 +25,10 @@ func followSpanFates(spans []capture.Span, prefixes [][]capture.Span, processors
 	if len(prefixes) == 0 {
 		return fates
 	}
-	used := map[string]int{}
-	start := countSpanKeys(prefixes[0])
-	for i := range fates {
-		id := key(fates[i].Capture)
-		if used[id] < start[id] {
-			fates[i].Seen = true
-			fates[i].Current = spanWithKey(prefixes[0], id, used[id])
-			used[id]++
-		}
-	}
+	used := make([]bool, len(prefixes[0]))
+	matched := make([]bool, len(fates))
+	pairCapturePrefix(&fates, prefixes[0], used, matched, true)
+	pairCapturePrefix(&fates, prefixes[0], used, matched, false)
 	for p, proc := range processors {
 		if p+1 >= len(prefixes) {
 			break
@@ -86,6 +80,27 @@ func applySpanPrefix(fates *[]spanFate, next []capture.Span, processor string) {
 	}
 }
 
+func pairCapturePrefix(fates *[]spanFate, start []capture.Span, used, matched []bool, requireName bool) {
+	for i := range *fates {
+		if matched[i] {
+			continue
+		}
+		for j, span := range start {
+			if used[j] || key(span) != key((*fates)[i].Capture) {
+				continue
+			}
+			if requireName && span.Name != (*fates)[i].Capture.Name {
+				continue
+			}
+			used[j] = true
+			matched[i] = true
+			(*fates)[i].Seen = true
+			(*fates)[i].Current = span
+			break
+		}
+	}
+}
+
 func matchSpanPrefix(fates *[]spanFate, next []capture.Span, used, matched []bool, requireName bool) {
 	for i := range *fates {
 		fate := &(*fates)[i]
@@ -105,23 +120,6 @@ func matchSpanPrefix(fates *[]spanFate, next []capture.Span, used, matched []boo
 			break
 		}
 	}
-}
-
-func spanWithKey(spans []capture.Span, id string, n int) capture.Span {
-	seen := 0
-	for _, span := range spans {
-		if key(span) != id {
-			continue
-		}
-		if seen == n {
-			return span
-		}
-		seen++
-	}
-	if len(spans) == 0 {
-		return capture.Span{}
-	}
-	return spans[0]
 }
 
 func pairRewrittenSpans(gone, born []capture.Span) (map[int]int, bool) {
@@ -228,28 +226,8 @@ func pipelineExportedSpans(run *collector.Result, name string) []capture.Span {
 	return run.ExportedSpansByPipeline[name]
 }
 
-func exportedSpanCount(spans []capture.Span, span capture.Span) int {
-	if span.SpanID == "" {
-		return 0
-	}
-	n := 0
-	id := key(span)
-	for _, got := range spans {
-		if key(got) == id {
-			n++
-		}
-	}
-	return n
-}
-
 func spanFateByCapture(fates []spanFate, span capture.Span) spanFate {
-	id := key(span)
-	for _, fate := range fates {
-		if key(fate.Capture) == id {
-			return fate
-		}
-	}
-	return spanFate{}
+	return spanFateForDest(fates, span)
 }
 
 // spanMatch is how one span was found among spans that may share an identity.
@@ -283,13 +261,20 @@ func exportedSpanMatch(spans []capture.Span, span capture.Span, siblings []captu
 				named++
 			}
 		}
+		captureNamed := namedCaptureSiblings(siblings, span)
+		if captureNamed > 1 {
+			if named == 0 {
+				return spanMatch{}
+			}
+			return spanMatch{Found: true, Ambiguous: true}
+		}
 		if named == 1 {
 			return spanMatch{Found: true}
 		}
 		if named > 1 {
 			return spanMatch{Found: true, Ambiguous: true}
 		}
-		if len(same) == 1 && siblingOwnsExportedSpan(siblings, span, same[0]) {
+		if siblingOwnsExportedSpan(siblings, span, same[0]) || captureSiblingSharesIdentity(siblings, span) {
 			return spanMatch{}
 		}
 		if len(same) == 1 {
@@ -297,10 +282,63 @@ func exportedSpanMatch(spans []capture.Span, span capture.Span, siblings []captu
 		}
 		return spanMatch{}
 	}
+	if captureSiblingSharesIdentity(siblings, span) {
+		return spanMatch{Found: true, Ambiguous: true}
+	}
 	if len(same) == 1 {
 		return spanMatch{Found: true}
 	}
 	return spanMatch{Found: true, Ambiguous: true}
+}
+
+func namedCaptureSiblings(siblings []capture.Span, span capture.Span) int {
+	if span.Name == "" {
+		return 0
+	}
+	n := 0
+	for _, other := range siblings {
+		if key(other) == key(span) && other.Name == span.Name {
+			n++
+		}
+	}
+	return n
+}
+
+func captureSiblingSharesIdentity(siblings []capture.Span, span capture.Span) bool {
+	for _, other := range siblings {
+		if key(other) != key(span) {
+			continue
+		}
+		if other.Name != span.Name {
+			return true
+		}
+	}
+	return false
+}
+
+func captureExportNameCount(exported []capture.Span, span capture.Span) int {
+	n := 0
+	for _, got := range exported {
+		if key(got) == key(span) && got.Name == span.Name {
+			n++
+		}
+	}
+	return n
+}
+
+func spanNeedsIsolate(exported []capture.Span, span capture.Span, siblings []capture.Span) bool {
+	match := exportedSpanMatch(exported, span, siblings)
+	if !match.Found || match.Ambiguous {
+		return true
+	}
+	if namedCaptureSiblings(siblings, span) > 1 && captureExportNameCount(exported, span) < namedCaptureSiblings(siblings, span) {
+		return true
+	}
+	return false
+}
+
+func indistinguishableCaptureSpan(span capture.Span, siblings []capture.Span) bool {
+	return namedCaptureSiblings(siblings, span) > 1
 }
 
 func siblingOwnsExportedSpan(siblings []capture.Span, span, exported capture.Span) bool {
@@ -422,12 +460,4 @@ func spanFateForDest(fates []spanFate, span capture.Span) spanFate {
 		return out
 	}
 	return spanFate{}
-}
-
-func exportedHasSpan(exported map[string]capture.Span, span capture.Span) bool {
-	if exported == nil || span.SpanID == "" {
-		return false
-	}
-	_, ok := exported[key(span)]
-	return ok
 }

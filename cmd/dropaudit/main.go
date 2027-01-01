@@ -84,6 +84,8 @@ func runDemo(args []string) error {
 		spanID string
 	}{
 		{"Health-check filter", "health-filter", ""},
+		{"Duplicate span identity does not hide a filter drop", "duplicate-span-identity-filter", ""},
+		{"Duplicate span identity on a traces route is reported from the destination that received that span", "duplicate-span-identity-route", ""},
 		{"Tail sampling beside a filter", "tail-and-filter", ""},
 		{"Default groupbytrace hold exports both spans", "groupbytrace", ""},
 		{"groupbytrace then a health filter names the filter", "groupbytrace-filter", ""},
@@ -168,7 +170,11 @@ func writeReport(report *audit.Report, asJSON bool) error {
 	for _, span := range report.Spans {
 		switch span.Result {
 		case audit.ResultExported:
-			fmt.Printf("span %s  %s  exported\n", span.SpanID, span.Name)
+			fmt.Printf("span %s  %s  exported", span.SpanID, span.Name)
+			if span.Detail != "" {
+				fmt.Printf("  %s", span.Detail)
+			}
+			fmt.Println()
 		case audit.ResultPartial:
 			fmt.Printf("span %s  %s  partial", span.SpanID, span.Name)
 			if span.Detail != "" {

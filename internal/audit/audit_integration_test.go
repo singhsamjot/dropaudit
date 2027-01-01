@@ -27,6 +27,72 @@ func TestHealthFilterDropsOnlyTheHealthSpan(t *testing.T) {
 	}
 }
 
+func TestDuplicateSpanIdentityFilterDoesNotReportTheDroppedSpanExported(t *testing.T) {
+	report := runFixture(t, "duplicate-span-identity-filter", nil)
+	if len(report.Spans) != 2 {
+		t.Fatalf("spans = %+v", report.Spans)
+	}
+	health := spanByName(report, "GET /health")
+	if health.Result != ResultDropped || health.Processor != "filter/health" {
+		t.Fatalf("health span = %+v", health)
+	}
+	if health.Result == ResultExported {
+		t.Fatal("dropped health span was reported as exported")
+	}
+	if health.Condition != `attributes["http.route"] == "/health"` {
+		t.Fatalf("health condition = %q", health.Condition)
+	}
+	pay := spanByName(report, "GET /pay")
+	if pay.Result != ResultExported {
+		t.Fatalf("pay span = %+v", pay)
+	}
+	if pay.SpanID != "1111111111111111" || health.SpanID != "1111111111111111" {
+		t.Fatalf("span ids health=%q pay=%q", health.SpanID, pay.SpanID)
+	}
+}
+
+func TestDuplicateSpanIdentityFilterSpanIDExplainsBothCaptureSpans(t *testing.T) {
+	report := runFixture(t, "duplicate-span-identity-filter", []string{"1111111111111111"})
+	if len(report.Spans) != 2 {
+		t.Fatalf("spans = %+v", report.Spans)
+	}
+	health := spanByName(report, "GET /health")
+	if health.Result != ResultDropped || health.Processor != "filter/health" {
+		t.Fatalf("health span = %+v", health)
+	}
+	pay := spanByName(report, "GET /pay")
+	if pay.Result != ResultExported {
+		t.Fatalf("pay span = %+v", pay)
+	}
+}
+
+func TestDuplicateSpanIdentityRouteDoesNotReportTheHealthSpanExportedFromOther(t *testing.T) {
+	report := runFixture(t, "duplicate-span-identity-route", nil)
+	if len(report.Spans) != 2 {
+		t.Fatalf("spans = %+v", report.Spans)
+	}
+	health := spanByName(report, "GET /health")
+	if health.Result != ResultDropped || health.Processor != "filter/health" {
+		t.Fatalf("health span = %+v", health)
+	}
+	if destByName(health, "traces/health").Result != ResultDropped {
+		t.Fatalf("health destinations = %+v", health.Destinations)
+	}
+	if destByName(health, "traces/other").Result != "" {
+		t.Fatalf("health span was named on traces/other: %+v", health.Destinations)
+	}
+	if destByName(health, "traces/other").Result == ResultExported {
+		t.Fatal("dropped health span was reported exported from traces/other")
+	}
+	pay := spanByName(report, "GET /pay")
+	assertDestinations(t, pay, ResultExported, map[string]string{
+		"traces/other": ResultExported,
+	})
+	if destByName(pay, "traces/health").Result != "" {
+		t.Fatalf("pay span was named on traces/health: %+v", pay.Destinations)
+	}
+}
+
 func TestDefaultGroupByTraceHoldKeepsBothSpansExported(t *testing.T) {
 	report := runFixture(t, "groupbytrace", nil)
 	got := bySpan(report)
@@ -904,6 +970,15 @@ func bySpan(report *Report) map[string]SpanResult {
 		out[span.SpanID] = span
 	}
 	return out
+}
+
+func spanByName(report *Report, name string) SpanResult {
+	for _, span := range report.Spans {
+		if span.Name == name {
+			return span
+		}
+	}
+	return SpanResult{}
 }
 
 func destByName(span SpanResult, name string) DestResult {
