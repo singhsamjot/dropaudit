@@ -353,6 +353,209 @@ func TestAbsentSpanIsNotBlamedOnTheCollector(t *testing.T) {
 	}
 }
 
+func TestTracesSpanIDRewriteIsNotADrop(t *testing.T) {
+	report := runFixture(t, "traces-span-id-rewrite", nil)
+	got := bySpan(report)
+	health := got["1111111111111111"]
+	if health.Result != ResultRewritten {
+		t.Fatalf("health span = %+v", health)
+	}
+	if health.Result == ResultDropped {
+		t.Fatal("rewritten health span was reported as dropped")
+	}
+	if health.Processor != "transform/spanid" {
+		t.Fatalf("rewrite processor = %q", health.Processor)
+	}
+	if health.Cause != CauseRewrite {
+		t.Fatalf("rewrite cause = %q", health.Cause)
+	}
+	if health.Detail != "span=aaaaaaaaaaaaaaaa" {
+		t.Fatalf("rewritten identity = %q", health.Detail)
+	}
+	if health.SpanID != "1111111111111111" {
+		t.Fatalf("capture span id was replaced: %+v", health)
+	}
+	cart := got["2222222222222222"]
+	if cart.Result != ResultExported {
+		t.Fatalf("sibling span = %+v", cart)
+	}
+}
+
+func TestRewrittenExportSpanIDStaysNotInCapture(t *testing.T) {
+	report := runFixture(t, "traces-span-id-rewrite", []string{"aaaaaaaaaaaaaaaa"})
+	if len(report.Spans) != 1 {
+		t.Fatalf("spans = %+v", report.Spans)
+	}
+	got := report.Spans[0]
+	if got.Result != ResultNotInCapture {
+		t.Fatalf("rewritten export span id = %+v", got)
+	}
+	if got.Processor != "" || got.Cause != "" {
+		t.Fatalf("rewritten export span id was blamed on the Collector: %+v", got)
+	}
+}
+
+func TestTracesTraceIDRewriteIsNotADrop(t *testing.T) {
+	report := runFixture(t, "traces-trace-id-rewrite", nil)
+	got := bySpan(report)
+	health := got["1111111111111111"]
+	if health.Result != ResultRewritten {
+		t.Fatalf("health span = %+v", health)
+	}
+	if health.Processor != "transform/traceid" {
+		t.Fatalf("rewrite processor = %q", health.Processor)
+	}
+	if health.Detail != "trace=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" {
+		t.Fatalf("rewritten identity = %q", health.Detail)
+	}
+	if health.TraceID != "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" {
+		t.Fatalf("capture trace id was replaced: %+v", health)
+	}
+	cart := got["2222222222222222"]
+	if cart.Result != ResultExported {
+		t.Fatalf("sibling span = %+v", cart)
+	}
+}
+
+func TestTracesDestinationRewriteIsNotADrop(t *testing.T) {
+	report := runFixture(t, "traces-route-dest-rewrite", nil)
+	got := bySpan(report)
+	health := got["1111111111111111"]
+	if health.Result != ResultRewritten {
+		t.Fatalf("health span = %+v", health)
+	}
+	if health.Result == ResultDropped {
+		t.Fatal("rewritten health span was reported as dropped")
+	}
+	if health.Processor != "transform/dest" {
+		t.Fatalf("rewrite processor = %q", health.Processor)
+	}
+	if health.Detail != "span=aaaaaaaaaaaaaaaa" {
+		t.Fatalf("rewritten identity = %q", health.Detail)
+	}
+	dest := destByName(health, "traces/health")
+	if dest.Result != ResultRewritten {
+		t.Fatalf("health destination = %+v", health.Destinations)
+	}
+	if dest.Processor != "transform/dest" {
+		t.Fatalf("health rewrite processor = %q", dest.Processor)
+	}
+	if dest.Detail != "span=aaaaaaaaaaaaaaaa" {
+		t.Fatalf("health destination rewritten identity = %q", dest.Detail)
+	}
+	if destByName(health, "traces/other").Result != "" {
+		t.Fatalf("health span was named on traces/other: %+v", health.Destinations)
+	}
+	cart := got["2222222222222222"]
+	if cart.Result != ResultExported {
+		t.Fatalf("cart span = %+v", cart)
+	}
+	if destByName(cart, "traces/other").Result != ResultExported {
+		t.Fatalf("cart destinations = %+v", cart.Destinations)
+	}
+}
+
+func TestTracesRewriteThenFilterNamesTheFilter(t *testing.T) {
+	report := runFixture(t, "traces-span-id-rewrite-filter", nil)
+	got := bySpan(report)
+	health := got["1111111111111111"]
+	if health.Result != ResultDropped {
+		t.Fatalf("health span = %+v", health)
+	}
+	if health.Processor != "filter/rewritten" {
+		t.Fatalf("drop processor = %q", health.Processor)
+	}
+	if health.Processor == "transform/spanid" {
+		t.Fatal("rewrite-then-filter drop named the rewriting processor")
+	}
+	if health.Condition != `span_id == SpanID(0xaaaaaaaaaaaaaaaa)` {
+		t.Fatalf("filter condition = %q", health.Condition)
+	}
+	cart := got["2222222222222222"]
+	if cart.Result != ResultExported {
+		t.Fatalf("sibling span = %+v", cart)
+	}
+}
+
+func TestTracesDestinationRewriteThenFilterNamesTheFilter(t *testing.T) {
+	report := runFixture(t, "traces-route-dest-rewrite-filter", nil)
+	got := bySpan(report)
+	health := got["1111111111111111"]
+	if health.Result != ResultDropped {
+		t.Fatalf("health span = %+v", health)
+	}
+	if health.Processor != "filter/rewritten" {
+		t.Fatalf("drop processor = %q", health.Processor)
+	}
+	if health.Processor == "transform/dest" {
+		t.Fatal("destination rewrite-then-filter drop named the rewriting processor")
+	}
+	if health.Condition != `span_id == SpanID(0xaaaaaaaaaaaaaaaa)` {
+		t.Fatalf("filter condition = %q", health.Condition)
+	}
+	dest := destByName(health, "traces/health")
+	if dest.Result != ResultDropped || dest.Processor != "filter/rewritten" {
+		t.Fatalf("health destination = %+v", dest)
+	}
+	if dest.Condition != `span_id == SpanID(0xaaaaaaaaaaaaaaaa)` {
+		t.Fatalf("health filter condition = %q", dest.Condition)
+	}
+	cart := got["2222222222222222"]
+	if cart.Result != ResultExported {
+		t.Fatalf("cart span = %+v", cart)
+	}
+	if destByName(cart, "traces/other").Result != ResultExported {
+		t.Fatalf("cart destinations = %+v", cart.Destinations)
+	}
+}
+
+func TestTracesNameRewriteStaysExported(t *testing.T) {
+	bin := requireCollector(t)
+	dir := t.TempDir()
+	cfg := filepath.Join(dir, "collector.yaml")
+	body := `
+receivers:
+  otlp:
+    protocols:
+      http:
+processors:
+  transform/rename:
+    error_mode: ignore
+    trace_statements:
+      - context: span
+        statements:
+          - set(name, "rewritten") where span_id == SpanID(0x1111111111111111)
+exporters:
+  debug:
+service:
+  pipelines:
+    traces:
+      receivers: [otlp]
+      processors: [transform/rename]
+      exporters: [debug]
+`
+	if err := os.WriteFile(cfg, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	report, err := Run(context.Background(), Options{
+		ConfigPath:  cfg,
+		CapturePath: filepath.Join("..", "..", "fixtures", "health-filter", "capture.json"),
+		Collector:   bin,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := bySpan(report)
+	health := got["1111111111111111"]
+	if health.Result != ResultExported {
+		t.Fatalf("renamed health span = %+v", health)
+	}
+	cart := got["2222222222222222"]
+	if cart.Result != ResultExported {
+		t.Fatalf("sibling span = %+v", cart)
+	}
+}
+
 func runFixture(t *testing.T, name string, spanIDs []string) *Report {
 	t.Helper()
 	bin := requireCollector(t)

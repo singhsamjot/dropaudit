@@ -1,0 +1,101 @@
+package audit
+
+import (
+	"testing"
+
+	"github.com/singhsamjot/dropaudit/internal/capture"
+)
+
+func TestPairRewrittenSpansUsesAFieldTheCaptureCarries(t *testing.T) {
+	gone := []capture.Span{
+		{TraceID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", SpanID: "1111111111111111", Name: "GET /health"},
+	}
+	born := []capture.Span{
+		{TraceID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", SpanID: "aaaaaaaaaaaaaaaa", Name: "GET /health"},
+	}
+	pairs, ambiguous := pairRewrittenSpans(gone, born)
+	if ambiguous {
+		t.Fatal("unique name should pair the rewritten health span")
+	}
+	if pairs[0] != 0 {
+		t.Fatalf("pairs = %v", pairs)
+	}
+}
+
+func TestPairRewrittenSpansDoesNotInventAnID(t *testing.T) {
+	gone := []capture.Span{
+		{TraceID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", SpanID: "1111111111111111", Name: "GET /health"},
+		{TraceID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", SpanID: "2222222222222222", Name: "GET /health"},
+	}
+	born := []capture.Span{
+		{TraceID: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", SpanID: "aaaaaaaaaaaaaaaa", Name: "changed-a"},
+		{TraceID: "cccccccccccccccccccccccccccccccc", SpanID: "cccccccccccccccc", Name: "changed-b"},
+	}
+	pairs, ambiguous := pairRewrittenSpans(gone, born)
+	if !ambiguous {
+		t.Fatalf("unmatched fields were paired: %v", pairs)
+	}
+	if len(pairs) != 0 {
+		t.Fatalf("invented pairs = %v", pairs)
+	}
+}
+
+func TestFollowSpanFatesNamesAFilterAfterARewriteWhenTheExportIsEmpty(t *testing.T) {
+	spans := []capture.Span{
+		{TraceID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", SpanID: "1111111111111111", Name: "GET /health"},
+	}
+	prefixes := [][]capture.Span{
+		{{TraceID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", SpanID: "1111111111111111", Name: "GET /health"}},
+		{{TraceID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", SpanID: "aaaaaaaaaaaaaaaa", Name: "GET /health"}},
+		nil,
+	}
+	fates := followSpanFates(spans, prefixes, []string{"transform/spanid", "filter/rewritten"})
+	if len(fates) != 1 {
+		t.Fatalf("fates = %+v", fates)
+	}
+	if fates[0].DropProcessor != "filter/rewritten" {
+		t.Fatalf("drop processor = %q", fates[0].DropProcessor)
+	}
+	if fates[0].Current.SpanID != "aaaaaaaaaaaaaaaa" {
+		t.Fatalf("rewritten span id = %q", fates[0].Current.SpanID)
+	}
+	if len(fates[0].Rewriters) != 1 || fates[0].Rewriters[0] != "transform/spanid" {
+		t.Fatalf("rewriters = %v", fates[0].Rewriters)
+	}
+}
+
+func TestFollowSpanFatesPairsATraceIDRewriteBySpanID(t *testing.T) {
+	spans := []capture.Span{
+		{TraceID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", SpanID: "1111111111111111", Name: "GET /health"},
+		{TraceID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", SpanID: "2222222222222222", Name: "GET /cart"},
+	}
+	prefixes := [][]capture.Span{
+		{
+			{TraceID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", SpanID: "1111111111111111", Name: "GET /health"},
+			{TraceID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", SpanID: "2222222222222222", Name: "GET /cart"},
+		},
+		{
+			{TraceID: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", SpanID: "1111111111111111", Name: "GET /health"},
+			{TraceID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", SpanID: "2222222222222222", Name: "GET /cart"},
+		},
+	}
+	fates := followSpanFates(spans, prefixes, []string{"transform/traceid"})
+	if len(fates) != 2 {
+		t.Fatalf("fates = %+v", fates)
+	}
+	if fates[0].DropProcessor != "" {
+		t.Fatalf("health drop processor = %q", fates[0].DropProcessor)
+	}
+	if fates[0].Current.TraceID != "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" {
+		t.Fatalf("rewritten trace id = %q", fates[0].Current.TraceID)
+	}
+	if fates[0].Current.SpanID != "1111111111111111" {
+		t.Fatalf("health span id changed to %q", fates[0].Current.SpanID)
+	}
+	if len(fates[0].Rewriters) != 1 || fates[0].Rewriters[0] != "transform/traceid" {
+		t.Fatalf("rewriters = %v", fates[0].Rewriters)
+	}
+	if fates[1].Current.SpanID != "2222222222222222" || len(fates[1].Rewriters) != 0 {
+		t.Fatalf("cart fate = %+v", fates[1])
+	}
+}

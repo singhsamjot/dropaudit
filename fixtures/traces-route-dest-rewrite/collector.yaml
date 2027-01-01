@@ -1,0 +1,37 @@
+receivers:
+  otlp:
+    protocols:
+      http:
+        endpoint: 127.0.0.1:4318
+
+connectors:
+  routing:
+    default_pipelines: [traces/other]
+    table:
+      - condition: span.attributes["http.route"] == "/health"
+        pipelines: [traces/health]
+
+processors:
+  transform/dest:
+    error_mode: ignore
+    trace_statements:
+      - context: span
+        statements:
+          - set(span_id, SpanID(0xaaaaaaaaaaaaaaaa)) where span_id == SpanID(0x1111111111111111)
+
+exporters:
+  debug:
+    verbosity: basic
+
+service:
+  pipelines:
+    traces/in:
+      receivers: [otlp]
+      exporters: [routing]
+    traces/health:
+      receivers: [routing]
+      processors: [transform/dest]
+      exporters: [debug]
+    traces/other:
+      receivers: [routing]
+      exporters: [debug]

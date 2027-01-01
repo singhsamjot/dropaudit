@@ -94,6 +94,11 @@ func runDemo(args []string) error {
 		{"Copy route with a destination filter", "route-copy-dest-filter", ""},
 		{"Route that names two traces pipelines", "route-two-pipelines", ""},
 		{"Copy route drop beside another destination export", "route-copy-drop", ""},
+		{"Transform rewrites a span id and does not drop it", "traces-span-id-rewrite", ""},
+		{"Trace id rewrite is reported from the export", "traces-trace-id-rewrite", ""},
+		{"Destination transform rewrites a routed span and does not drop it", "traces-route-dest-rewrite", ""},
+		{"Rewrite then a filter names the filter", "traces-span-id-rewrite-filter", ""},
+		{"Destination rewrite then a filter names the filter", "traces-route-dest-rewrite-filter", ""},
 		{"Logs filter drops the health log", "logs-health-filter", ""},
 		{"Two identical health logs cannot be told apart", "logs-identical-health", ""},
 		{"Same health body with distinct span ids", "logs-distinct-span-ids", ""},
@@ -167,12 +172,16 @@ func writeReport(report *audit.Report, asJSON bool) error {
 			fmt.Printf("span %s  %s  dropped", span.SpanID, span.Name)
 			writeDropFields(span.Processor, span.Cause, span.Condition, span.Policy, span.Detail)
 			fmt.Println()
+		case audit.ResultRewritten:
+			fmt.Printf("span %s  %s  rewritten", span.SpanID, span.Name)
+			writeDropFields(span.Processor, span.Cause, span.Condition, span.Policy, span.Detail)
+			fmt.Println()
 		default:
 			fmt.Printf("span %s  %s\n", span.SpanID, span.Result)
 		}
 		for _, dest := range span.Destinations {
 			fmt.Printf("  %s  %s", dest.Pipeline, dest.Result)
-			if dest.Result == audit.ResultDropped {
+			if dest.Result == audit.ResultDropped || dest.Result == audit.ResultRewritten {
 				writeDropFields(dest.Processor, dest.Cause, dest.Condition, dest.Policy, dest.Detail)
 			}
 			fmt.Println()

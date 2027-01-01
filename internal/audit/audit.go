@@ -139,7 +139,9 @@ func Run(ctx context.Context, opt Options) (*Report, error) {
 	}
 
 	prefixExport := make([]map[string]capture.Span, len(pipe.Processors)+1)
+	prefixSpans := make([][]capture.Span, len(pipe.Processors)+1)
 	prefixExport[len(pipe.Processors)] = full.Exported
+	prefixSpans[len(pipe.Processors)] = spansFromExport(full.Exported)
 	needIsolate := false
 	for _, span := range spans {
 		if _, ok := full.Exported[key(span)]; !ok {
@@ -147,6 +149,7 @@ func Run(ctx context.Context, opt Options) (*Report, error) {
 			break
 		}
 	}
+	var fates []spanFate
 	if needIsolate {
 		for n := 0; n < len(pipe.Processors); n++ {
 			run, err := collector.Replay(ctx, opt.Collector, pipe, n, payloads)
@@ -154,7 +157,9 @@ func Run(ctx context.Context, opt Options) (*Report, error) {
 				return nil, fmt.Errorf("replay with %d processors: %w", n, err)
 			}
 			prefixExport[n] = run.Exported
+			prefixSpans[n] = spansFromExport(run.Exported)
 		}
+		fates = followSpanFates(spans, prefixSpans, pipe.Processors)
 	}
 
 	report := &Report{Collector: opt.Collector.Version}
@@ -179,21 +184,46 @@ func Run(ctx context.Context, opt Options) (*Report, error) {
 	}
 
 	for _, span := range wanted {
-		if _, ok := full.Exported[key(span)]; ok {
-			report.Spans = append(report.Spans, SpanResult{
-				TraceID: span.TraceID,
-				SpanID:  span.SpanID,
-				Name:    span.Name,
-				Result:  ResultExported,
-			})
-			continue
-		}
-		report.Spans = append(report.Spans, attribute(span, pipe, prefixExport, full, fullScan))
+		report.Spans = append(report.Spans, attributeSpan(span, pipe, prefixExport, full, fullScan, spanFateByCapture(fates, span)))
 	}
 	return report, nil
 }
 
-func attribute(span capture.Span, pipe *config.Pipeline, prefixExport []map[string]capture.Span, full *collector.Result, scan logScan) SpanResult {
+func attributeSpan(span capture.Span, pipe *config.Pipeline, prefixExport []map[string]capture.Span, full *collector.Result, scan logScan, fate spanFate) SpanResult {
+	if exportedHasSpan(full.Exported, span) {
+		return SpanResult{
+			TraceID: span.TraceID,
+			SpanID:  span.SpanID,
+			Name:    span.Name,
+			Result:  ResultExported,
+		}
+	}
+	if fate.Seen && fate.Ambiguous {
+		return SpanResult{
+			TraceID:   span.TraceID,
+			SpanID:    span.SpanID,
+			Name:      span.Name,
+			Result:    ResultRewritten,
+			Processor: rewriteProcessors(fate.Rewriters),
+			Cause:     CauseUnknown,
+			Detail:    "unknown",
+		}
+	}
+	if fate.Seen && fate.DropProcessor == "" && len(fate.Rewriters) > 0 && exportedHasSpan(full.Exported, fate.Current) {
+		return SpanResult{
+			TraceID:   span.TraceID,
+			SpanID:    span.SpanID,
+			Name:      span.Name,
+			Result:    ResultRewritten,
+			Processor: rewriteProcessors(fate.Rewriters),
+			Cause:     CauseRewrite,
+			Detail:    rewrittenSpanDetail(span, fate.Current),
+		}
+	}
+	return attribute(span, pipe, prefixExport, full, scan, fate)
+}
+
+func attribute(span capture.Span, pipe *config.Pipeline, prefixExport []map[string]capture.Span, full *collector.Result, scan logScan, fate spanFate) SpanResult {
 	out := SpanResult{
 		TraceID: span.TraceID,
 		SpanID:  span.SpanID,
@@ -202,7 +232,14 @@ func attribute(span capture.Span, pipe *config.Pipeline, prefixExport []map[stri
 		Cause:   CauseUnknown,
 		Detail:  "unknown",
 	}
-	processor := droppingProcessor(span, pipe, prefixExport)
+	match := span
+	if fate.Seen && fate.Current.SpanID != "" {
+		match = fate.Current
+	}
+	processor := fate.DropProcessor
+	if processor == "" {
+		processor = droppingProcessor(span, pipe, prefixExport)
+	}
 	if processor == "" {
 		if scan.MemoryPressure || refusedMemory(full) {
 			out.Processor = memoryProcessor(pipe)
@@ -222,7 +259,10 @@ func attribute(span capture.Span, pipe *config.Pipeline, prefixExport []map[stri
 	switch config.ComponentType(processor) {
 	case "filter":
 		out.Cause = CauseFilter
-		if cond := matchingCondition(scan, processor, span.TraceID, span.SpanID); cond != "" {
+		if cond := matchingCondition(scan, processor, match.TraceID, match.SpanID); cond != "" {
+			out.Condition = cond
+			out.Detail = cond
+		} else if cond := matchingCondition(scan, processor, span.TraceID, span.SpanID); cond != "" {
 			out.Condition = cond
 			out.Detail = cond
 		} else {
@@ -231,7 +271,10 @@ func attribute(span capture.Span, pipe *config.Pipeline, prefixExport []map[stri
 		}
 	case "tail_sampling":
 		out.Cause = CauseTailSampling
-		if policy := scan.PolicyByTrace[span.TraceID]; policy != "" {
+		if policy := scan.PolicyByTrace[match.TraceID]; policy != "" {
+			out.Policy = policy
+			out.Detail = policy
+		} else if policy := scan.PolicyByTrace[span.TraceID]; policy != "" {
 			out.Policy = policy
 			out.Detail = policy
 		} else {
@@ -344,6 +387,7 @@ func runRouting(ctx context.Context, opt Options, pipe *config.Pipeline, payload
 
 	inputPipe := &config.Pipeline{Name: pipe.Routing.Input, Processors: pipe.Routing.InputProcessors, Raw: pipe.Raw}
 	inputPrefix := make([]map[string]capture.Span, len(pipe.Routing.InputProcessors)+1)
+	inputSpans := make([][]capture.Span, len(pipe.Routing.InputProcessors)+1)
 	routed, err := collector.ReplayRouting(ctx, opt.Collector, pipe, collector.RoutingPlan{
 		InputCount: len(pipe.Routing.InputProcessors),
 		DestCount:  pipe.Routing.ZeroDestCounts(),
@@ -359,6 +403,7 @@ func runRouting(ctx context.Context, opt Options, pipe *config.Pipeline, payload
 			break
 		}
 	}
+	var inputFates []spanFate
 	if needInput {
 		for n := 0; n <= len(pipe.Routing.InputProcessors); n++ {
 			run, err := collector.Replay(ctx, opt.Collector, inputPipe, n, payloads)
@@ -366,17 +411,23 @@ func runRouting(ctx context.Context, opt Options, pipe *config.Pipeline, payload
 				return nil, fmt.Errorf("replay input with %d processors: %w", n, err)
 			}
 			inputPrefix[n] = run.Exported
+			inputSpans[n] = spansFromExport(run.Exported)
 		}
+		inputFates = followSpanFates(spans, inputSpans, pipe.Routing.InputProcessors)
 	}
 
 	destPrefix := map[string][]map[string]capture.Span{}
+	destFates := map[string][]spanFate{}
 	for _, dest := range pipe.Routing.Destinations {
-		if !destDroppedReceived(spans, dest.Name, routed, full) {
+		if !destDroppedReceived(dest.Name, routed, full) {
 			continue
 		}
 		prefix := make([]map[string]capture.Span, len(dest.Processors)+1)
+		prefixSpans := make([][]capture.Span, len(dest.Processors)+1)
 		prefix[0] = pipelineExport(routed, dest.Name)
+		prefixSpans[0] = spansFromExport(prefix[0])
 		prefix[len(dest.Processors)] = pipelineExport(full, dest.Name)
+		prefixSpans[len(dest.Processors)] = spansFromExport(prefix[len(dest.Processors)])
 		for n := 1; n < len(dest.Processors); n++ {
 			counts := pipe.Routing.FullDestCounts()
 			counts[dest.Name] = n
@@ -388,8 +439,10 @@ func runRouting(ctx context.Context, opt Options, pipe *config.Pipeline, payload
 				return nil, fmt.Errorf("replay %s with %d processors: %w", dest.Name, n, err)
 			}
 			prefix[n] = pipelineExport(run, dest.Name)
+			prefixSpans[n] = spansFromExport(prefix[n])
 		}
 		destPrefix[dest.Name] = prefix
+		destFates[dest.Name] = followSpanFates(prefixSpans[0], prefixSpans, dest.Processors)
 	}
 
 	report := &Report{Collector: opt.Collector.Version}
@@ -414,19 +467,15 @@ func runRouting(ctx context.Context, opt Options, pipe *config.Pipeline, payload
 	}
 
 	for _, span := range wanted {
-		report.Spans = append(report.Spans, attributeRouting(span, pipe, inputPipe, inputPrefix, routed, destPrefix, full, fullScan))
+		report.Spans = append(report.Spans, attributeRouting(span, pipe, inputPipe, inputPrefix, routed, destPrefix, destFates, full, fullScan, spanFateByCapture(inputFates, span)))
 	}
 	return report, nil
 }
 
-func destDroppedReceived(spans []capture.Span, destName string, routed, full *collector.Result) bool {
+func destDroppedReceived(destName string, routed, full *collector.Result) bool {
 	received := pipelineExport(routed, destName)
 	exported := pipelineExport(full, destName)
-	for _, span := range spans {
-		k := key(span)
-		if _, ok := received[k]; !ok {
-			continue
-		}
+	for k := range received {
 		if _, ok := exported[k]; !ok {
 			return true
 		}
@@ -434,19 +483,23 @@ func destDroppedReceived(spans []capture.Span, destName string, routed, full *co
 	return false
 }
 
-func attributeRouting(span capture.Span, pipe, inputPipe *config.Pipeline, inputPrefix []map[string]capture.Span, routed *collector.Result, destPrefix map[string][]map[string]capture.Span, full *collector.Result, scan logScan) SpanResult {
-	if processor := droppingProcessor(span, inputPipe, inputPrefix); processor != "" {
-		return attribute(span, inputPipe, inputPrefix, full, scan)
+func attributeRouting(span capture.Span, pipe, inputPipe *config.Pipeline, inputPrefix []map[string]capture.Span, routed *collector.Result, destPrefix map[string][]map[string]capture.Span, destFates map[string][]spanFate, full *collector.Result, scan logScan, fate spanFate) SpanResult {
+	if fate.Seen && (fate.DropProcessor != "" || fate.Ambiguous) {
+		return attributeSpan(span, inputPipe, inputPrefix, full, scan, fate)
 	}
-	destNames := receivingPipelines(span, pipe.Routing, routed)
+	if !fate.Seen {
+		if processor := droppingProcessor(span, inputPipe, inputPrefix); processor != "" {
+			return attribute(span, inputPipe, inputPrefix, full, scan, fate)
+		}
+	}
+	match := span
+	if fate.Seen && fate.Current.SpanID != "" {
+		match = fate.Current
+	}
+	destNames := receivingPipelines(match, pipe.Routing, routed)
 	if len(destNames) == 0 {
-		if _, ok := full.Exported[key(span)]; ok {
-			return SpanResult{
-				TraceID: span.TraceID,
-				SpanID:  span.SpanID,
-				Name:    span.Name,
-				Result:  ResultExported,
-			}
+		if exportedHasSpan(full.Exported, match) || exportedHasSpan(full.Exported, span) {
+			return rewrittenOrExportedSpan(span, match, fate)
 		}
 		out := SpanResult{
 			TraceID:   span.TraceID,
@@ -457,7 +510,11 @@ func attributeRouting(span capture.Span, pipe, inputPipe *config.Pipeline, input
 			Cause:     CauseUnknown,
 			Detail:    "unknown",
 		}
-		if cond := matchingRouteCondition(scan, pipe.Routing.Connector, span.TraceID, span.SpanID); cond != "" {
+		if cond := matchingRouteCondition(scan, pipe.Routing.Connector, match.TraceID, match.SpanID); cond != "" {
+			out.Cause = CauseRouting
+			out.Condition = cond
+			out.Detail = cond
+		} else if cond := matchingRouteCondition(scan, pipe.Routing.Connector, span.TraceID, span.SpanID); cond != "" {
 			out.Cause = CauseRouting
 			out.Condition = cond
 			out.Detail = cond
@@ -479,9 +536,47 @@ func attributeRouting(span capture.Span, pipe, inputPipe *config.Pipeline, input
 	exported := 0
 	dropped := 0
 	var lastDrop DestResult
+	var destRewriters []string
+	var destCurrent capture.Span
+	destRewritten := false
 	for _, destName := range destNames {
+		destFate := spanFateByCapture(destFates[destName], match)
+		current := match
+		if destFate.Seen && destFate.Current.SpanID != "" {
+			current = destFate.Current
+		}
+		destExport := pipelineExport(full, destName)
 		destResult := DestResult{Pipeline: destName, Result: ResultExported}
-		if _, ok := pipelineExport(full, destName)[key(span)]; ok {
+		if destFate.Seen && destFate.Ambiguous {
+			exported++
+			destRewritten = true
+			destRewriters = append(destRewriters, destFate.Rewriters...)
+			destCurrent = current
+			destResult = DestResult{
+				Pipeline:  destName,
+				Result:    ResultRewritten,
+				Processor: rewriteProcessors(append([]string{}, fate.Rewriters...)),
+				Cause:     CauseUnknown,
+				Detail:    "unknown",
+			}
+			if destResult.Processor == "" {
+				destResult.Processor = rewriteProcessors(destFate.Rewriters)
+			}
+			out.Destinations = append(out.Destinations, destResult)
+			continue
+		}
+		if destFate.DropProcessor == "" && exportedHasSpan(destExport, current) {
+			exported++
+			if destFate.Seen && len(destFate.Rewriters) > 0 && spanIdentityChanged(match, current) {
+				destRewritten = true
+				destRewriters = append(destRewriters, destFate.Rewriters...)
+				destCurrent = current
+				destResult = destRewrittenSpanResult(destName, span, current, destFate)
+			}
+			out.Destinations = append(out.Destinations, destResult)
+			continue
+		}
+		if exportedHasSpan(destExport, match) || exportedHasSpan(destExport, span) {
 			exported++
 			out.Destinations = append(out.Destinations, destResult)
 			continue
@@ -489,7 +584,10 @@ func attributeRouting(span capture.Span, pipe, inputPipe *config.Pipeline, input
 		dropped++
 		dest, _ := pipe.Routing.DestByName(destName)
 		destPipe := &config.Pipeline{Name: dest.Name, Processors: dest.Processors, Raw: pipe.Raw}
-		attr := attribute(span, destPipe, destPrefix[dest.Name], full, scan)
+		attr := attribute(match, destPipe, destPrefix[dest.Name], destSpanResult(full, destName), scan, destFate)
+		attr.TraceID = span.TraceID
+		attr.SpanID = span.SpanID
+		attr.Name = span.Name
 		destResult = DestResult{
 			Pipeline:  destName,
 			Result:    ResultDropped,
@@ -499,11 +597,32 @@ func attributeRouting(span capture.Span, pipe, inputPipe *config.Pipeline, input
 			Policy:    attr.Policy,
 			Detail:    attr.Detail,
 		}
+		if attr.Result == ResultRewritten {
+			dropped--
+			exported++
+			destRewritten = true
+			destRewriters = append(destRewriters, destFate.Rewriters...)
+			if destFate.Current.SpanID != "" {
+				destCurrent = destFate.Current
+			}
+			destResult.Result = ResultRewritten
+			lastDrop = DestResult{}
+			out.Destinations = append(out.Destinations, destResult)
+			continue
+		}
 		lastDrop = destResult
 		out.Destinations = append(out.Destinations, destResult)
 	}
 	switch {
 	case exported > 0 && dropped == 0:
+		if len(fate.Rewriters) > 0 || destRewritten {
+			rewritten := rewrittenOrExportedSpan(span, match, fate)
+			if destRewritten {
+				rewritten = rewrittenFromDestSpan(span, match, destCurrent, fate, destRewriters)
+			}
+			rewritten.Destinations = out.Destinations
+			return rewritten
+		}
 		out.Result = ResultExported
 	case exported == 0 && dropped > 0:
 		out.Result = ResultDropped
@@ -516,6 +635,62 @@ func attributeRouting(span capture.Span, pipe, inputPipe *config.Pipeline, input
 		out.Result = ResultPartial
 		out.Detail = "a destination exported this span and another destination dropped it"
 	}
+	return out
+}
+
+func destSpanResult(full *collector.Result, destName string) *collector.Result {
+	if full == nil {
+		return &collector.Result{}
+	}
+	return &collector.Result{
+		Exported:           pipelineExport(full, destName),
+		ExportedByPipeline: full.ExportedByPipeline,
+		Logs:               full.Logs,
+		HTTPStatus:         full.HTTPStatus,
+		HTTPBody:           full.HTTPBody,
+		Refused:            full.Refused,
+	}
+}
+
+func destRewrittenSpanResult(destName string, record, current capture.Span, destFate spanFate) DestResult {
+	return DestResult{
+		Pipeline:  destName,
+		Result:    ResultRewritten,
+		Processor: rewriteProcessors(destFate.Rewriters),
+		Cause:     CauseRewrite,
+		Detail:    rewrittenSpanDetail(record, current),
+	}
+}
+
+func rewrittenFromDestSpan(span, match, destCurrent capture.Span, fate spanFate, destRewriters []string) SpanResult {
+	current := destCurrent
+	if current.SpanID == "" {
+		current = match
+	}
+	out := rewrittenOrExportedSpan(span, current, fate)
+	processors := append([]string{}, fate.Rewriters...)
+	processors = append(processors, destRewriters...)
+	out.Result = ResultRewritten
+	out.Processor = rewriteProcessors(processors)
+	out.Cause = CauseRewrite
+	out.Detail = rewrittenSpanDetail(span, current)
+	return out
+}
+
+func rewrittenOrExportedSpan(span, match capture.Span, fate spanFate) SpanResult {
+	out := SpanResult{
+		TraceID: span.TraceID,
+		SpanID:  span.SpanID,
+		Name:    span.Name,
+	}
+	if fate.Seen && len(fate.Rewriters) > 0 && spanIdentityChanged(span, match) {
+		out.Result = ResultRewritten
+		out.Processor = rewriteProcessors(fate.Rewriters)
+		out.Cause = CauseRewrite
+		out.Detail = rewrittenSpanDetail(span, match)
+		return out
+	}
+	out.Result = ResultExported
 	return out
 }
 

@@ -1,0 +1,24 @@
+receivers:
+  otlp:
+    protocols:
+      http:
+        endpoint: 127.0.0.1:4318
+
+processors:
+  transform/traceid:
+    error_mode: ignore
+    trace_statements:
+      - context: span
+        statements:
+          - set(trace_id, TraceID(0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb)) where span_id == SpanID(0x1111111111111111)
+
+exporters:
+  debug:
+    verbosity: basic
+
+service:
+  pipelines:
+    traces:
+      receivers: [otlp]
+      processors: [transform/traceid]
+      exporters: [debug]
