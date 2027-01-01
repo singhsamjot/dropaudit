@@ -252,6 +252,178 @@ func spanFateByCapture(fates []spanFate, span capture.Span) spanFate {
 	return spanFate{}
 }
 
+// spanMatch is how one span was found among spans that may share an identity.
+type spanMatch struct {
+	Found     bool
+	Ambiguous bool
+}
+
+// exportedSpanMatch finds a span by identity, then by name when two spans share
+// that identity. A unique identity still matches after a name rewrite, unless a
+// sibling already carries that exported name. When two spans still share an
+// identity and a name, the match is ambiguous.
+func exportedSpanMatch(spans []capture.Span, span capture.Span, siblings []capture.Span) spanMatch {
+	if span.SpanID == "" {
+		return spanMatch{}
+	}
+	var same []capture.Span
+	id := key(span)
+	for _, got := range spans {
+		if key(got) == id {
+			same = append(same, got)
+		}
+	}
+	if len(same) == 0 {
+		return spanMatch{}
+	}
+	if span.Name != "" {
+		named := 0
+		for _, got := range same {
+			if got.Name == span.Name {
+				named++
+			}
+		}
+		if named == 1 {
+			return spanMatch{Found: true}
+		}
+		if named > 1 {
+			return spanMatch{Found: true, Ambiguous: true}
+		}
+		if len(same) == 1 && siblingOwnsExportedSpan(siblings, span, same[0]) {
+			return spanMatch{}
+		}
+		if len(same) == 1 {
+			return spanMatch{Found: true}
+		}
+		return spanMatch{}
+	}
+	if len(same) == 1 {
+		return spanMatch{Found: true}
+	}
+	return spanMatch{Found: true, Ambiguous: true}
+}
+
+func siblingOwnsExportedSpan(siblings []capture.Span, span, exported capture.Span) bool {
+	if exported.Name == "" {
+		return false
+	}
+	for _, other := range siblings {
+		if key(other) != key(exported) {
+			continue
+		}
+		if key(other) == key(span) && other.Name == span.Name {
+			continue
+		}
+		if other.Name == exported.Name {
+			return true
+		}
+	}
+	return false
+}
+
+func currentSpanMatches(spans []capture.Span, fates []spanFate) []capture.Span {
+	out := make([]capture.Span, len(spans))
+	for i, span := range spans {
+		fate := spanFateByCapture(fates, span)
+		if fate.Seen && fate.Current.SpanID != "" {
+			out[i] = fate.Current
+			continue
+		}
+		out[i] = span
+	}
+	return out
+}
+
+func destDroppedUnpaired(received, exported []capture.Span) bool {
+	used := make([]bool, len(exported))
+	matched := make([]bool, len(received))
+	matchReceivedSpans(received, exported, used, matched, true)
+	matchReceivedSpans(received, exported, used, matched, false)
+	for _, ok := range matched {
+		if !ok {
+			return true
+		}
+	}
+	return false
+}
+
+func matchReceivedSpans(received, exported []capture.Span, used, matched []bool, requireName bool) {
+	for i, span := range received {
+		if matched[i] {
+			continue
+		}
+		same := 0
+		for j, got := range exported {
+			if used[j] || key(got) != key(span) {
+				continue
+			}
+			if requireName && got.Name != span.Name {
+				continue
+			}
+			same++
+		}
+		if !requireName && same != 1 {
+			continue
+		}
+		if requireName && same == 0 {
+			continue
+		}
+		if requireName && same > 1 {
+			continue
+		}
+		for j, got := range exported {
+			if used[j] || key(got) != key(span) {
+				continue
+			}
+			if requireName && got.Name != span.Name {
+				continue
+			}
+			used[j] = true
+			matched[i] = true
+			break
+		}
+	}
+}
+
+func spanFateForDest(fates []spanFate, span capture.Span) spanFate {
+	if span.SpanID == "" {
+		return spanFate{}
+	}
+	var same []spanFate
+	id := key(span)
+	for _, fate := range fates {
+		if key(fate.Capture) == id {
+			same = append(same, fate)
+		}
+	}
+	if len(same) == 0 {
+		return spanFate{}
+	}
+	if len(same) == 1 {
+		return same[0]
+	}
+	if span.Name == "" {
+		out := same[0]
+		out.Ambiguous = true
+		return out
+	}
+	var named []spanFate
+	for _, fate := range same {
+		if fate.Capture.Name == span.Name {
+			named = append(named, fate)
+		}
+	}
+	if len(named) == 1 {
+		return named[0]
+	}
+	if len(named) > 1 {
+		out := named[0]
+		out.Ambiguous = true
+		return out
+	}
+	return spanFate{}
+}
+
 func exportedHasSpan(exported map[string]capture.Span, span capture.Span) bool {
 	if exported == nil || span.SpanID == "" {
 		return false

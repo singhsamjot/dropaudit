@@ -612,6 +612,115 @@ func TestTracesCollidingRewriteThenFilterNamesTheFilter(t *testing.T) {
 	}
 }
 
+func TestTracesCollidingRewriteThenRouteFollowsEachDestination(t *testing.T) {
+	report := runFixture(t, "traces-span-id-rewrite-collision-route", nil)
+	got := bySpan(report)
+	health := got["1111111111111111"]
+	if health.Result != ResultRewritten {
+		t.Fatalf("health span = %+v", health)
+	}
+	if health.Processor != "transform/spanid" {
+		t.Fatalf("rewrite processor = %q", health.Processor)
+	}
+	if health.Detail != "span=2222222222222222  these spans now share an identity" {
+		t.Fatalf("rewritten identity = %q", health.Detail)
+	}
+	if destByName(health, "traces/health").Result != ResultExported {
+		t.Fatalf("health destination = %+v", health.Destinations)
+	}
+	if destByName(health, "traces/other").Result != "" {
+		t.Fatalf("health span was named on traces/other: %+v", health.Destinations)
+	}
+	cart := got["2222222222222222"]
+	assertDestinations(t, cart, ResultExported, map[string]string{
+		"traces/other": ResultExported,
+	})
+	if destByName(cart, "traces/health").Result != "" {
+		t.Fatalf("cart span was named on traces/health: %+v", cart.Destinations)
+	}
+}
+
+func TestTracesCollidingRewriteThenCopyDoesNotNameTheSiblingOnTheCopyDestination(t *testing.T) {
+	report := runFixture(t, "traces-span-id-rewrite-collision-copy", nil)
+	got := bySpan(report)
+	health := got["1111111111111111"]
+	if health.Result != ResultRewritten {
+		t.Fatalf("health span = %+v", health)
+	}
+	if health.Processor != "transform/spanid" {
+		t.Fatalf("rewrite processor = %q", health.Processor)
+	}
+	if destByName(health, "traces/health").Result != ResultExported {
+		t.Fatalf("health copy destination = %+v", health.Destinations)
+	}
+	if destByName(health, "traces/other").Result != ResultExported {
+		t.Fatalf("health default destination = %+v", health.Destinations)
+	}
+	if len(health.Destinations) != 2 {
+		t.Fatalf("health destinations = %+v", health.Destinations)
+	}
+	cart := got["2222222222222222"]
+	assertDestinations(t, cart, ResultExported, map[string]string{
+		"traces/other": ResultExported,
+	})
+	if destByName(cart, "traces/health").Result != "" {
+		t.Fatalf("cart span was named on traces/health: %+v", cart.Destinations)
+	}
+}
+
+func TestTracesCollidingRewriteThenDestinationFilterNamesTheFilterForThatSpanOnly(t *testing.T) {
+	report := runFixture(t, "traces-span-id-rewrite-collision-route-filter", nil)
+	got := bySpan(report)
+	health := got["1111111111111111"]
+	if health.Result != ResultDropped {
+		t.Fatalf("health span = %+v", health)
+	}
+	if health.Processor != "filter/health" {
+		t.Fatalf("drop processor = %q", health.Processor)
+	}
+	if health.Condition != `name == "GET /health"` {
+		t.Fatalf("filter condition = %q", health.Condition)
+	}
+	dest := destByName(health, "traces/health")
+	if dest.Result != ResultDropped || dest.Processor != "filter/health" {
+		t.Fatalf("health destination = %+v", dest)
+	}
+	if destByName(health, "traces/other").Result != "" {
+		t.Fatalf("health span was named on traces/other: %+v", health.Destinations)
+	}
+	cart := got["2222222222222222"]
+	if cart.Result != ResultExported {
+		t.Fatalf("cart span = %+v", cart)
+	}
+	if cart.Processor == "filter/health" {
+		t.Fatal("destination filter was named as a dropper of the cart span")
+	}
+	assertDestinations(t, cart, ResultExported, map[string]string{
+		"traces/other": ResultExported,
+	})
+	if destByName(cart, "traces/health").Result != "" {
+		t.Fatalf("cart span was named on traces/health: %+v", cart.Destinations)
+	}
+}
+
+func TestTracesCollidingRewriteThenRouteSpanIDStillExplainsTheCaptureSpan(t *testing.T) {
+	report := runFixture(t, "traces-span-id-rewrite-collision-route", []string{"1111111111111111"})
+	if len(report.Spans) != 1 {
+		t.Fatalf("spans = %+v", report.Spans)
+	}
+	got := report.Spans[0]
+	if got.Result != ResultRewritten || got.Processor != "transform/spanid" {
+		t.Fatalf("capture health span = %+v", got)
+	}
+	cart := runFixture(t, "traces-span-id-rewrite-collision-route", []string{"2222222222222222"})
+	if len(cart.Spans) != 1 {
+		t.Fatalf("spans = %+v", cart.Spans)
+	}
+	if cart.Spans[0].Result != ResultExported || cart.Spans[0].Name != "GET /cart" {
+		t.Fatalf("capture cart span = %+v", cart.Spans[0])
+	}
+}
+
 func TestTracesNameRewriteStaysExported(t *testing.T) {
 	bin := requireCollector(t)
 	dir := t.TempDir()

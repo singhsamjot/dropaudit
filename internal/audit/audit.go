@@ -466,24 +466,18 @@ func runRouting(ctx context.Context, opt Options, pipe *config.Pipeline, payload
 		}
 	}
 
+	siblings := currentSpanMatches(spans, inputFates)
 	for _, span := range wanted {
-		report.Spans = append(report.Spans, attributeRouting(span, pipe, inputPipe, inputPrefix, routed, destPrefix, destFates, full, fullScan, spanFateByCapture(inputFates, span)))
+		report.Spans = append(report.Spans, attributeRouting(span, pipe, inputPipe, inputPrefix, routed, destPrefix, destFates, full, fullScan, spanFateByCapture(inputFates, span), siblings))
 	}
 	return report, nil
 }
 
 func destDroppedReceived(destName string, routed, full *collector.Result) bool {
-	received := countSpanKeys(pipelineExportedSpans(routed, destName))
-	exported := countSpanKeys(pipelineExportedSpans(full, destName))
-	for k, n := range received {
-		if exported[k] < n {
-			return true
-		}
-	}
-	return false
+	return destDroppedUnpaired(pipelineExportedSpans(routed, destName), pipelineExportedSpans(full, destName))
 }
 
-func attributeRouting(span capture.Span, pipe, inputPipe *config.Pipeline, inputPrefix []map[string]capture.Span, routed *collector.Result, destPrefix map[string][]map[string]capture.Span, destFates map[string][]spanFate, full *collector.Result, scan logScan, fate spanFate) SpanResult {
+func attributeRouting(span capture.Span, pipe, inputPipe *config.Pipeline, inputPrefix []map[string]capture.Span, routed *collector.Result, destPrefix map[string][]map[string]capture.Span, destFates map[string][]spanFate, full *collector.Result, scan logScan, fate spanFate, siblings []capture.Span) SpanResult {
 	if fate.Seen && (fate.DropProcessor != "" || fate.Ambiguous) {
 		return attributeSpan(span, inputPipe, inputPrefix, full, scan, fate)
 	}
@@ -496,9 +490,9 @@ func attributeRouting(span capture.Span, pipe, inputPipe *config.Pipeline, input
 	if fate.Seen && fate.Current.SpanID != "" {
 		match = fate.Current
 	}
-	destNames := receivingPipelines(match, pipe.Routing, routed)
+	destNames := receivingPipelines(match, pipe.Routing, routed, siblings)
 	if len(destNames) == 0 {
-		if exportedSpanCount(full.ExportedSpans, match) > 0 || exportedSpanCount(full.ExportedSpans, span) > 0 {
+		if exportedSpanMatch(full.ExportedSpans, match, siblings).Found || exportedSpanMatch(full.ExportedSpans, span, siblings).Found {
 			return rewrittenOrExportedSpan(span, match, fate)
 		}
 		out := SpanResult{
@@ -540,14 +534,15 @@ func attributeRouting(span capture.Span, pipe, inputPipe *config.Pipeline, input
 	var destCurrent capture.Span
 	destRewritten := false
 	for _, destName := range destNames {
-		destFate := spanFateByCapture(destFates[destName], match)
+		destFate := spanFateForDest(destFates[destName], match)
 		current := match
 		if destFate.Seen && destFate.Current.SpanID != "" {
 			current = destFate.Current
 		}
 		destSpans := pipelineExportedSpans(full, destName)
 		destResult := DestResult{Pipeline: destName, Result: ResultExported}
-		if destFate.Seen && destFate.Ambiguous {
+		currentMatch := exportedSpanMatch(destSpans, current, siblings)
+		if destFate.Seen && destFate.Ambiguous || currentMatch.Ambiguous {
 			exported++
 			destRewritten = true
 			destRewriters = append(destRewriters, destFate.Rewriters...)
@@ -565,7 +560,7 @@ func attributeRouting(span capture.Span, pipe, inputPipe *config.Pipeline, input
 			out.Destinations = append(out.Destinations, destResult)
 			continue
 		}
-		if destFate.DropProcessor == "" && exportedSpanCount(destSpans, current) > 0 {
+		if destFate.DropProcessor == "" && currentMatch.Found {
 			exported++
 			if destFate.Seen && len(destFate.Rewriters) > 0 && spanIdentityChanged(match, current) {
 				destRewritten = true
@@ -577,7 +572,8 @@ func attributeRouting(span capture.Span, pipe, inputPipe *config.Pipeline, input
 			out.Destinations = append(out.Destinations, destResult)
 			continue
 		}
-		if destFate.DropProcessor == "" && (exportedSpanCount(destSpans, match) > 0 || exportedSpanCount(destSpans, span) > 0) && !(destFate.Seen && len(destFate.Rewriters) > 0 && spanIdentityChanged(match, current)) {
+		matchPresent := exportedSpanMatch(destSpans, match, siblings).Found || exportedSpanMatch(destSpans, span, siblings).Found
+		if destFate.DropProcessor == "" && matchPresent && !(destFate.Seen && len(destFate.Rewriters) > 0 && spanIdentityChanged(match, current)) {
 			exported++
 			out.Destinations = append(out.Destinations, destResult)
 			continue
@@ -618,14 +614,15 @@ func attributeRouting(span capture.Span, pipe, inputPipe *config.Pipeline, input
 	case exported > 0 && dropped == 0:
 		if len(fate.Rewriters) > 0 || destRewritten {
 			rewritten := rewrittenOrExportedSpan(span, match, fate)
+			current := match
 			if destRewritten {
 				rewritten = rewrittenFromDestSpan(span, match, destCurrent, fate, destRewriters)
-				current := destCurrent
+				current = destCurrent
 				if current.SpanID == "" {
 					current = match
 				}
-				rewritten.Detail = withSharedSpanIdentity(rewritten.Detail, full.ExportedSpans, current)
 			}
+			rewritten.Detail = withSharedSpanIdentity(rewritten.Detail, full.ExportedSpans, current)
 			rewritten.Destinations = out.Destinations
 			return rewritten
 		}
@@ -702,13 +699,13 @@ func rewrittenOrExportedSpan(span, match capture.Span, fate spanFate) SpanResult
 	return out
 }
 
-func receivingPipelines(span capture.Span, routing *config.Routing, routed *collector.Result) []string {
+func receivingPipelines(span capture.Span, routing *config.Routing, routed *collector.Result, siblings []capture.Span) []string {
 	if routed == nil || routing == nil {
 		return nil
 	}
 	var names []string
 	for _, dest := range routing.Destinations {
-		if exportedSpanCount(pipelineExportedSpans(routed, dest.Name), span) > 0 {
+		if exportedSpanMatch(pipelineExportedSpans(routed, dest.Name), span, siblings).Found {
 			names = append(names, dest.Name)
 		}
 	}

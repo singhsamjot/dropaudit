@@ -153,6 +153,55 @@ func TestFollowSpanFatesDoesNotInventASpanWhenNamesCollide(t *testing.T) {
 	}
 }
 
+func TestExportedSpanMatchPairsASharedIdentityByName(t *testing.T) {
+	spans := []capture.Span{
+		{TraceID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", SpanID: "2222222222222222", Name: "GET /health"},
+		{TraceID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", SpanID: "2222222222222222", Name: "GET /cart"},
+	}
+	health := capture.Span{TraceID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", SpanID: "2222222222222222", Name: "GET /health"}
+	got := exportedSpanMatch(spans, health, spans)
+	if !got.Found || got.Ambiguous {
+		t.Fatalf("health match = %+v", got)
+	}
+	cart := capture.Span{TraceID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", SpanID: "2222222222222222", Name: "GET /cart"}
+	got = exportedSpanMatch(spans, cart, spans)
+	if !got.Found || got.Ambiguous {
+		t.Fatalf("cart match = %+v", got)
+	}
+	other := []capture.Span{
+		{TraceID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", SpanID: "2222222222222222", Name: "GET /cart"},
+	}
+	got = exportedSpanMatch(other, health, spans)
+	if got.Found {
+		t.Fatal("health span was paired to a destination that exported only the cart span")
+	}
+	healthOnly := []capture.Span{
+		{TraceID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", SpanID: "2222222222222222", Name: "GET /health"},
+	}
+	got = exportedSpanMatch(healthOnly, cart, spans)
+	if got.Found {
+		t.Fatal("cart span was paired to a destination that exported only the rewritten health span")
+	}
+	renamed := []capture.Span{
+		{TraceID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", SpanID: "1111111111111111", Name: "rewritten"},
+	}
+	got = exportedSpanMatch(renamed, capture.Span{TraceID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", SpanID: "1111111111111111", Name: "GET /health"}, nil)
+	if !got.Found || got.Ambiguous {
+		t.Fatalf("unique identity name rewrite = %+v", got)
+	}
+}
+
+func TestExportedSpanMatchDoesNotInventASpanWhenNamesCollide(t *testing.T) {
+	spans := []capture.Span{
+		{TraceID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", SpanID: "2222222222222222", Name: "GET /health"},
+		{TraceID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", SpanID: "2222222222222222", Name: "GET /health"},
+	}
+	got := exportedSpanMatch(spans, capture.Span{TraceID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", SpanID: "2222222222222222", Name: "GET /health"}, spans)
+	if !got.Found || !got.Ambiguous {
+		t.Fatalf("shared identity and name = %+v", got)
+	}
+}
+
 func TestFollowSpanFatesPairsATraceIDRewriteBySpanID(t *testing.T) {
 	spans := []capture.Span{
 		{TraceID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", SpanID: "1111111111111111", Name: "GET /health"},
