@@ -135,6 +135,11 @@ func followDedupedLogs(fates *[]logFate, next []capture.LogRecord, processor str
 		gone[i] = group.record
 	}
 	pairs, ambiguous := pairRewritten(gone, born)
+	usedBorn := map[int]bool{}
+	for _, bi := range pairs {
+		usedBorn[bi] = true
+	}
+	leftoverBorn := len(born) - len(usedBorn)
 	for gi, group := range groups {
 		for _, idx := range group.idxs {
 			fate := &(*fates)[idx]
@@ -143,7 +148,7 @@ func followDedupedLogs(fates *[]logFate, next []capture.LogRecord, processor str
 				fate.Rewriters = append(fate.Rewriters, processor)
 				continue
 			}
-			if ambiguous && len(born) > 0 {
+			if ambiguous && leftoverBorn > 0 {
 				fate.Ambiguous = true
 				fate.Rewriters = append(fate.Rewriters, processor)
 				continue
@@ -270,6 +275,31 @@ func logRecordInExport(exported []capture.LogRecord, record capture.LogRecord) b
 	}
 	_, ok := logDedupSurvivor(exported, record)
 	return ok
+}
+
+// rewrittenLogStillExported reports whether this export still carried a
+// rewritten form of the record. Pairing prefers a span id when both records
+// carry one, then the body. The command does not invent a log identity.
+func rewrittenLogStillExported(exported []capture.LogRecord, fate logFate, record capture.LogRecord) bool {
+	if logRecordInExport(exported, fate.Current) || logRecordInExport(exported, record) {
+		return true
+	}
+	for _, candidate := range exported {
+		if rewrittenLogExportMatch(record, candidate) || rewrittenLogExportMatch(fate.Current, candidate) {
+			return true
+		}
+	}
+	return false
+}
+
+func rewrittenLogExportMatch(original, candidate capture.LogRecord) bool {
+	if original.SpanID != "" && candidate.SpanID != "" {
+		return original.SpanID == candidate.SpanID
+	}
+	if original.Body != "" && original.Body == candidate.Body {
+		return true
+	}
+	return false
 }
 
 func omittedLogDetail() string {

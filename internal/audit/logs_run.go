@@ -81,7 +81,7 @@ func attributeLog(record capture.LogRecord, group logGroup, pipe *config.Pipelin
 		return out
 	}
 	if fate.Seen && fate.Ambiguous {
-		if logRecordInExport(full.ExportedLogs, fate.Current) || logRecordInExport(full.ExportedLogs, record) {
+		if rewrittenLogStillExported(full.ExportedLogs, fate, record) {
 			out.Result = ResultRewritten
 			out.Processor = rewriteProcessors(fate.Rewriters)
 			out.Cause = CauseUnknown
@@ -451,7 +451,7 @@ func attributeLogRouting(record capture.LogRecord, group logGroup, pipe, inputPi
 		destRecords := pipelineLogExport(full, destName)
 		destResult := DestResult{Pipeline: destName, Result: ResultExported}
 		if destFate.Seen && destFate.Ambiguous {
-			if logRecordInExport(destRecords, current) || logRecordInExport(destRecords, match) || logRecordInExport(destRecords, record) {
+			if rewrittenLogStillExported(destRecords, destFate, match) || rewrittenLogStillExported(destRecords, destFate, record) || rewrittenLogStillExported(destRecords, destFate, current) {
 				exported++
 				destRewritten = true
 				destRewriters = append(destRewriters, destFate.Rewriters...)

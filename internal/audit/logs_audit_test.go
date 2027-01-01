@@ -655,6 +655,253 @@ func TestLogsAttributesRewriteIsReportedFromTheRouteExport(t *testing.T) {
 	}
 }
 
+func TestDistinctSpanIDAttributesRewriteIsNotADrop(t *testing.T) {
+	report := runFixture(t, "logs-distinct-span-ids-attributes", nil)
+	if len(report.Logs) != 3 {
+		t.Fatalf("logs = %+v", report.Logs)
+	}
+	for _, spanID := range []string{"1111111111111111", "2222222222222222"} {
+		record := logBySpan(report, spanID)
+		if record.Result != ResultRewritten {
+			t.Fatalf("health log %s = %+v", spanID, record)
+		}
+		if record.Result == ResultDropped {
+			t.Fatal("rewritten health log was reported as dropped")
+		}
+		if record.Processor != "attributes/route" {
+			t.Fatalf("health rewrite processor = %q", record.Processor)
+		}
+		if record.Indistinguishable {
+			t.Fatalf("distinct span id was reported as indistinguishable: %+v", record)
+		}
+		if !strings.Contains(record.Detail, "http.route=/rewritten") {
+			t.Fatalf("rewritten fields = %q", record.Detail)
+		}
+	}
+	cart := logByBody(report, "cart ok")
+	if cart.Result != ResultRewritten || cart.Processor != "attributes/route" {
+		t.Fatalf("cart log = %+v", cart)
+	}
+	if cart.SpanID != "" {
+		t.Fatalf("invented span id %q", cart.SpanID)
+	}
+	if !strings.Contains(cart.Detail, "http.route=/rewritten") {
+		t.Fatalf("cart rewritten fields = %q", cart.Detail)
+	}
+}
+
+func TestDistinctSpanIDAttributesRewriteThenFilterNamesTheFilter(t *testing.T) {
+	report := runFixture(t, "logs-distinct-span-ids-attributes-filter", nil)
+	for _, spanID := range []string{"1111111111111111", "2222222222222222"} {
+		record := logBySpan(report, spanID)
+		if record.Result != ResultRewritten || record.Processor != "attributes/route" {
+			t.Fatalf("health log %s = %+v", spanID, record)
+		}
+	}
+	cart := logByBody(report, "cart ok")
+	if cart.Result != ResultDropped {
+		t.Fatalf("cart log = %+v", cart)
+	}
+	if cart.Processor != "filter/cart" {
+		t.Fatalf("cart processor = %q", cart.Processor)
+	}
+	if cart.Processor == "attributes/route" {
+		t.Fatal("rewrite-then-filter drop named the rewriting processor")
+	}
+	if cart.Condition != `body == "cart ok"` {
+		t.Fatalf("cart condition = %q", cart.Condition)
+	}
+}
+
+func TestIdenticalAttributesRewriteIsNotADrop(t *testing.T) {
+	report := runFixture(t, "logs-identical-attributes", nil)
+	health := logsByBody(report, "health check")
+	if len(health) != 2 {
+		t.Fatalf("health logs = %+v", health)
+	}
+	for _, record := range health {
+		if record.Result != ResultRewritten {
+			t.Fatalf("identical rewritten log = %+v", record)
+		}
+		if record.Result == ResultDropped {
+			t.Fatal("rewritten identical health log was reported as dropped")
+		}
+		if record.Processor != "attributes/route" {
+			t.Fatalf("health rewrite processor = %q", record.Processor)
+		}
+		if !record.Indistinguishable {
+			t.Fatalf("identical rewritten log was reported as distinguishable: %+v", record)
+		}
+		if !strings.Contains(record.Detail, "cannot be told apart") {
+			t.Fatalf("identical rewritten log did not say the records cannot be told apart: %+v", record)
+		}
+		if record.SpanID != "" {
+			t.Fatalf("invented span id %q", record.SpanID)
+		}
+		if !strings.Contains(record.Detail, "http.route=/rewritten") {
+			t.Fatalf("rewritten fields = %q", record.Detail)
+		}
+	}
+	cart := logByBody(report, "cart ok")
+	if cart.Result != ResultRewritten || cart.Processor != "attributes/route" {
+		t.Fatalf("cart log = %+v", cart)
+	}
+	if cart.Result == ResultDropped {
+		t.Fatal("distinguishable rewritten cart log was reported as dropped")
+	}
+	if cart.Indistinguishable {
+		t.Fatalf("cart log was reported as indistinguishable: %+v", cart)
+	}
+	if !strings.Contains(cart.Detail, "http.route=/rewritten") {
+		t.Fatalf("cart rewritten fields = %q", cart.Detail)
+	}
+}
+
+func TestIdenticalAttributesRewriteThenFilterNamesTheFilter(t *testing.T) {
+	report := runFixture(t, "logs-identical-attributes-filter", nil)
+	health := logsByBody(report, "health check")
+	if len(health) != 2 {
+		t.Fatalf("health logs = %+v", health)
+	}
+	for _, record := range health {
+		if record.Result != ResultRewritten || record.Processor != "attributes/route" {
+			t.Fatalf("health log = %+v", record)
+		}
+		if !strings.Contains(record.Detail, "cannot be told apart") {
+			t.Fatalf("identical rewritten log did not say the records cannot be told apart: %+v", record)
+		}
+	}
+	cart := logByBody(report, "cart ok")
+	if cart.Result != ResultDropped {
+		t.Fatalf("cart log = %+v", cart)
+	}
+	if cart.Processor != "filter/cart" {
+		t.Fatalf("cart processor = %q", cart.Processor)
+	}
+	if cart.Processor == "attributes/route" {
+		t.Fatal("rewrite-then-filter drop named the rewriting processor")
+	}
+	if cart.Condition != `body == "cart ok"` {
+		t.Fatalf("cart condition = %q", cart.Condition)
+	}
+}
+
+func TestIdenticalGroupByAttrsRewriteIsNotADrop(t *testing.T) {
+	report := runFixture(t, "logs-identical-groupbyattrs", nil)
+	health := logsByBody(report, "health check")
+	if len(health) != 2 {
+		t.Fatalf("health logs = %+v", health)
+	}
+	for _, record := range health {
+		if record.Result != ResultRewritten {
+			t.Fatalf("groupbyattrs health log = %+v", record)
+		}
+		if record.Processor != "groupbyattrs" {
+			t.Fatalf("health rewrite processor = %q", record.Processor)
+		}
+		if !strings.Contains(record.Detail, "cannot be told apart") {
+			t.Fatalf("identical rewritten log did not say the records cannot be told apart: %+v", record)
+		}
+		if !strings.Contains(record.Detail, "http.route=/health") {
+			t.Fatalf("rewritten fields = %q", record.Detail)
+		}
+	}
+	cart := logByBody(report, "cart ok")
+	if cart.Result != ResultRewritten || cart.Processor != "groupbyattrs" {
+		t.Fatalf("cart log = %+v", cart)
+	}
+	if cart.Result == ResultDropped {
+		t.Fatal("distinguishable rewritten cart log was reported as dropped")
+	}
+	if !strings.Contains(cart.Detail, "http.route=/cart") {
+		t.Fatalf("cart rewritten fields = %q", cart.Detail)
+	}
+}
+
+func TestIdenticalGroupByAttrsRewriteThenFilterNamesTheFilter(t *testing.T) {
+	report := runFixture(t, "logs-identical-groupbyattrs-filter", nil)
+	health := logsByBody(report, "health check")
+	if len(health) != 2 {
+		t.Fatalf("health logs = %+v", health)
+	}
+	for _, record := range health {
+		if record.Result != ResultDropped {
+			t.Fatalf("health log = %+v", record)
+		}
+		if record.Processor != "filter/health" {
+			t.Fatalf("health processor = %q", record.Processor)
+		}
+		if record.Processor == "groupbyattrs" {
+			t.Fatal("rewrite-then-filter drop named the rewriting processor")
+		}
+		if record.Condition != `body == "health check"` {
+			t.Fatalf("health condition = %q", record.Condition)
+		}
+	}
+	cart := logByBody(report, "cart ok")
+	if cart.Result != ResultRewritten || cart.Processor != "groupbyattrs" {
+		t.Fatalf("cart log = %+v", cart)
+	}
+}
+
+func TestIdenticalResourceRewriteIsNotADrop(t *testing.T) {
+	report := runFixture(t, "logs-identical-resource", nil)
+	health := logsByBody(report, "health check")
+	if len(health) != 2 {
+		t.Fatalf("health logs = %+v", health)
+	}
+	for _, record := range health {
+		if record.Result != ResultRewritten {
+			t.Fatalf("resource health log = %+v", record)
+		}
+		if record.Processor != "resource" {
+			t.Fatalf("health rewrite processor = %q", record.Processor)
+		}
+		if !strings.Contains(record.Detail, "cannot be told apart") {
+			t.Fatalf("identical rewritten log did not say the records cannot be told apart: %+v", record)
+		}
+		if !strings.Contains(record.Detail, "service.name=rewritten") {
+			t.Fatalf("rewritten fields = %q", record.Detail)
+		}
+	}
+	cart := logByBody(report, "cart ok")
+	if cart.Result != ResultRewritten || cart.Processor != "resource" {
+		t.Fatalf("cart log = %+v", cart)
+	}
+	if cart.Result == ResultDropped {
+		t.Fatal("distinguishable rewritten cart log was reported as dropped")
+	}
+	if !strings.Contains(cart.Detail, "service.name=rewritten") {
+		t.Fatalf("cart rewritten fields = %q", cart.Detail)
+	}
+}
+
+func TestIdenticalResourceRewriteThenFilterNamesTheFilter(t *testing.T) {
+	report := runFixture(t, "logs-identical-resource-filter", nil)
+	health := logsByBody(report, "health check")
+	if len(health) != 2 {
+		t.Fatalf("health logs = %+v", health)
+	}
+	for _, record := range health {
+		if record.Result != ResultDropped {
+			t.Fatalf("health log = %+v", record)
+		}
+		if record.Processor != "filter/health" {
+			t.Fatalf("health processor = %q", record.Processor)
+		}
+		if record.Processor == "resource" {
+			t.Fatal("rewrite-then-filter drop named the rewriting processor")
+		}
+		if record.Condition != `attributes["http.route"] == "/health"` {
+			t.Fatalf("health condition = %q", record.Condition)
+		}
+	}
+	cart := logByBody(report, "cart ok")
+	if cart.Result != ResultRewritten || cart.Processor != "resource" {
+		t.Fatalf("cart log = %+v", cart)
+	}
+}
+
 func TestIdenticalRewrittenLogsCannotBeToldApart(t *testing.T) {
 	bin := requireCollector(t)
 	dir := t.TempDir()
