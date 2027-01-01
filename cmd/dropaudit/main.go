@@ -113,6 +113,8 @@ func runDemo(args []string) error {
 		{"Colliding rewrite then a destination rename stays exported", "traces-span-id-rewrite-collision-route-dest-rename", ""},
 		{"Colliding rewrite then a destination rename onto an unused name stays exported", "traces-span-id-rewrite-collision-route-dest-rename-ready", ""},
 		{"Colliding rewrite then a destination rename then a filter names the filter", "traces-span-id-rewrite-collision-route-dest-rename-filter", ""},
+		{"Destination fan-out names every exporter that exported the span", "traces-route-dest-fanout", ""},
+		{"Destination fan-out then a filter names the filter", "traces-route-dest-fanout-filter", ""},
 		{"Logs filter drops the health log", "logs-health-filter", ""},
 		{"Two identical health logs cannot be told apart", "logs-identical-health", ""},
 		{"Same health body with distinct span ids", "logs-distinct-span-ids", ""},

@@ -256,6 +256,60 @@ service:
 	}
 }
 
+func TestAcceptsTracesDestinationFanout(t *testing.T) {
+	pipe, err := Load(filepath.Join("..", "..", "fixtures", "traces-route-dest-fanout", "collector.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pipe.Routing == nil || len(pipe.Routing.Destinations) != 2 {
+		t.Fatalf("routing = %+v", pipe.Routing)
+	}
+	health, ok := pipe.Routing.DestByName("traces/health")
+	if !ok {
+		t.Fatalf("destinations = %+v", pipe.Routing.Destinations)
+	}
+	if len(health.Exporters) != 2 {
+		t.Fatalf("health exporters = %v", health.Exporters)
+	}
+	dir := t.TempDir()
+	out, paths, err := pipe.ReplayRouting(0, pipe.Routing.FullDestCounts(), "127.0.0.1:4318", dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(out)
+	if strings.Contains(text, "debug/health-a") || strings.Contains(text, "debug/health-b") {
+		t.Fatalf("replay kept the original destination exporters:\n%s", text)
+	}
+	if paths["traces/health debug/health-a"] == "" || paths["traces/health debug/health-b"] == "" {
+		t.Fatalf("export paths = %v", paths)
+	}
+	if paths["traces/other"] == "" {
+		t.Fatalf("export paths = %v", paths)
+	}
+}
+
+func TestRejectsTracesInputFanout(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "collector.yaml")
+	body := `
+service:
+  pipelines:
+    traces:
+      receivers: [otlp]
+      exporters: [debug, file]
+`
+	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, err := Load(path)
+	if err == nil {
+		t.Fatal("expected input fan-out to be refused")
+	}
+	if !strings.Contains(err.Error(), "fan-out from the input pipeline") {
+		t.Fatalf("error = %v", err)
+	}
+}
+
 func TestAcceptsRoutingCopyAndSeveralPipelines(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "collector.yaml")
@@ -669,6 +723,29 @@ service:
       exporters: [debug]
 `,
 			want: "routing connector",
+		},
+		{
+			name: "destination-fan-out",
+			body: `
+connectors:
+  routing:
+    default_pipelines: [logs/other]
+    table:
+      - condition: log.attributes["region"] == "east"
+        pipelines: [logs/east]
+service:
+  pipelines:
+    logs/in:
+      receivers: [otlp]
+      exporters: [routing]
+    logs/east:
+      receivers: [routing]
+      exporters: [debug, file]
+    logs/other:
+      receivers: [routing]
+      exporters: [debug]
+`,
+			want: "fan-out from the input pipeline",
 		},
 	}
 	for _, tc := range cases {
