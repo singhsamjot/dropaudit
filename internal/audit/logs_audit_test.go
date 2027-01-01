@@ -252,18 +252,293 @@ func TestLogsResourceRouteIsReportedFromTheExport(t *testing.T) {
 	}
 }
 
-func TestLogsCopyRouteIsRefused(t *testing.T) {
+func TestLogsCopyRouteNamesEveryExportingDestination(t *testing.T) {
+	report := runFixture(t, "logs-route-copy", nil)
+	assertCopyDestinations(t, logByBody(report, "health check"), ResultExported, map[string]string{
+		"logs/archive": ResultExported,
+		"logs/other":   ResultExported,
+	})
+	assertCopyDestinations(t, logByBody(report, "cart ok"), ResultExported, map[string]string{
+		"logs/archive": ResultExported,
+		"logs/other":   ResultExported,
+	})
+	payment := logByBody(report, "payment failed")
+	assertCopyDestinations(t, payment, ResultExported, map[string]string{
+		"logs/archive": ResultExported,
+		"logs/errors":  ResultExported,
+	})
+	for _, record := range report.Logs {
+		if record.Condition != "" {
+			t.Fatalf("copy route named a condition for an exported record: %+v", record)
+		}
+		if strings.Contains(record.Detail, "true") {
+			t.Fatalf("copy route() where true was reported as identifying one log record: %+v", record)
+		}
+	}
+}
+
+func TestLogsCopyDestinationDropIsNamedBesideTheOtherExport(t *testing.T) {
 	bin := requireCollector(t)
-	_, err := Run(context.Background(), Options{
-		ConfigPath:  filepath.Join("..", "..", "fixtures", "logs-route-copy", "collector.yaml"),
+	dir := t.TempDir()
+	cfg := filepath.Join(dir, "collector.yaml")
+	body := `
+receivers:
+  otlp:
+    protocols:
+      http:
+connectors:
+  routing:
+    default_pipelines: [logs/other]
+    table:
+      - condition: "true"
+        action: copy
+        pipelines: [logs/archive]
+      - condition: log.body == "payment failed"
+        pipelines: [logs/errors]
+processors:
+  filter/errors:
+    error_mode: ignore
+    logs:
+      log_record:
+        - 'body == "payment failed"'
+exporters:
+  debug:
+service:
+  pipelines:
+    logs/in:
+      receivers: [otlp]
+      exporters: [routing]
+    logs/archive:
+      receivers: [routing]
+      exporters: [debug]
+    logs/errors:
+      receivers: [routing]
+      processors: [filter/errors]
+      exporters: [debug]
+    logs/other:
+      receivers: [routing]
+      exporters: [debug]
+`
+	if err := os.WriteFile(cfg, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	report, err := Run(context.Background(), Options{
+		ConfigPath:  cfg,
 		CapturePath: filepath.Join("..", "..", "fixtures", "logs-route-copy", "capture.json"),
 		Collector:   bin,
 	})
-	if err == nil {
-		t.Fatal("expected logs action: copy to be refused")
+	if err != nil {
+		t.Fatal(err)
 	}
-	if !strings.Contains(err.Error(), "logs action: copy") {
-		t.Fatalf("error = %v", err)
+	payment := logByBody(report, "payment failed")
+	if payment.Result != ResultPartial {
+		t.Fatalf("copied payment log = %+v", payment)
+	}
+	archive := destLogByName(payment, "logs/archive")
+	if archive.Result != ResultExported {
+		t.Fatalf("archive destination = %+v", payment.Destinations)
+	}
+	errors := destLogByName(payment, "logs/errors")
+	if errors.Result != ResultDropped || errors.Processor != "filter/errors" {
+		t.Fatalf("errors destination = %+v", errors)
+	}
+	if errors.Condition != `body == "payment failed"` {
+		t.Fatalf("errors filter condition = %q", errors.Condition)
+	}
+	assertCopyDestinations(t, logByBody(report, "health check"), ResultExported, map[string]string{
+		"logs/archive": ResultExported,
+		"logs/other":   ResultExported,
+	})
+}
+
+func TestLogsCopyArchiveDropIsNamedBesideTheOtherExport(t *testing.T) {
+	bin := requireCollector(t)
+	dir := t.TempDir()
+	cfg := filepath.Join(dir, "collector.yaml")
+	body := `
+receivers:
+  otlp:
+    protocols:
+      http:
+connectors:
+  routing:
+    default_pipelines: [logs/other]
+    table:
+      - condition: "true"
+        action: copy
+        pipelines: [logs/archive]
+      - condition: log.body == "payment failed"
+        pipelines: [logs/errors]
+processors:
+  filter/health:
+    error_mode: ignore
+    logs:
+      log_record:
+        - 'body == "health check"'
+exporters:
+  debug:
+service:
+  pipelines:
+    logs/in:
+      receivers: [otlp]
+      exporters: [routing]
+    logs/archive:
+      receivers: [routing]
+      processors: [filter/health]
+      exporters: [debug]
+    logs/errors:
+      receivers: [routing]
+      exporters: [debug]
+    logs/other:
+      receivers: [routing]
+      exporters: [debug]
+`
+	if err := os.WriteFile(cfg, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	report, err := Run(context.Background(), Options{
+		ConfigPath:  cfg,
+		CapturePath: filepath.Join("..", "..", "fixtures", "logs-route-copy", "capture.json"),
+		Collector:   bin,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	health := logByBody(report, "health check")
+	if health.Result != ResultPartial {
+		t.Fatalf("copied health log = %+v", health)
+	}
+	archive := destLogByName(health, "logs/archive")
+	if archive.Result != ResultDropped || archive.Processor != "filter/health" {
+		t.Fatalf("archive destination = %+v", archive)
+	}
+	if archive.Condition != `body == "health check"` {
+		t.Fatalf("archive filter condition = %q", archive.Condition)
+	}
+	other := destLogByName(health, "logs/other")
+	if other.Result != ResultExported {
+		t.Fatalf("other destination = %+v", health.Destinations)
+	}
+	assertCopyDestinations(t, logByBody(report, "payment failed"), ResultExported, map[string]string{
+		"logs/archive": ResultExported,
+		"logs/errors":  ResultExported,
+	})
+}
+
+func TestUnmatchedLogsCopyFollowsThePinnedCollectorExport(t *testing.T) {
+	bin := requireCollector(t)
+	dir := t.TempDir()
+	cfg := filepath.Join(dir, "collector.yaml")
+	body := `
+receivers:
+  otlp:
+    protocols:
+      http:
+connectors:
+  routing:
+    table:
+      - condition: log.body == "payment failed"
+        action: copy
+        pipelines: [logs/errors]
+exporters:
+  debug:
+service:
+  pipelines:
+    logs/in:
+      receivers: [otlp]
+      exporters: [routing]
+    logs/errors:
+      receivers: [routing]
+      exporters: [debug]
+`
+	if err := os.WriteFile(cfg, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	report, err := Run(context.Background(), Options{
+		ConfigPath:  cfg,
+		CapturePath: filepath.Join("..", "..", "fixtures", "logs-route-copy", "capture.json"),
+		Collector:   bin,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	payment := logByBody(report, "payment failed")
+	if payment.Result != ResultExported || destLogByName(payment, "logs/errors").Result != ResultExported {
+		t.Fatalf("matched copy log = %+v", payment)
+	}
+	for _, body := range []string{"health check", "cart ok"} {
+		record := logByBody(report, body)
+		if record.Result != ResultDropped {
+			t.Fatalf("%s was omitted by the pinned Collector and reported as %+v", body, record)
+		}
+		if record.Processor != "routing" {
+			t.Fatalf("%s drop named %q, want the routing connector", body, record.Processor)
+		}
+		if record.Condition != `log.body == "payment failed"` {
+			t.Fatalf("%s condition = %q", body, record.Condition)
+		}
+	}
+}
+
+func TestIdenticalCopiedLogsCannotBeToldApart(t *testing.T) {
+	bin := requireCollector(t)
+	dir := t.TempDir()
+	capturePath := filepath.Join(dir, "capture.json")
+	capture := `{"resourceLogs":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"checkout"}}]},"scopeLogs":[{"scope":{"name":"dropaudit.fixture"},"logRecords":[{"timeUnixNano":"1700000000000000000","body":{"stringValue":"payment failed"},"attributes":[{"key":"http.route","value":{"stringValue":"/pay"}}]},{"timeUnixNano":"1700000000000000000","body":{"stringValue":"payment failed"},"attributes":[{"key":"http.route","value":{"stringValue":"/pay"}}]},{"timeUnixNano":"1700000000000100000","body":{"stringValue":"cart ok"},"attributes":[{"key":"http.route","value":{"stringValue":"/cart"}}]}]}]}]}`
+	if err := os.WriteFile(capturePath, []byte(capture), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	report, err := Run(context.Background(), Options{
+		ConfigPath:  filepath.Join("..", "..", "fixtures", "logs-route-copy", "collector.yaml"),
+		CapturePath: capturePath,
+		Collector:   bin,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var payment []LogResult
+	for _, record := range report.Logs {
+		if record.Body == "payment failed" {
+			payment = append(payment, record)
+		}
+	}
+	if len(payment) != 2 {
+		t.Fatalf("payment logs = %+v", report.Logs)
+	}
+	for _, record := range payment {
+		assertCopyDestinations(t, record, ResultExported, map[string]string{
+			"logs/archive": ResultExported,
+			"logs/errors":  ResultExported,
+		})
+		if !record.Indistinguishable {
+			t.Fatalf("identical copied log was reported as distinguishable: %+v", record)
+		}
+		if !strings.Contains(record.Detail, "cannot be told apart") {
+			t.Fatalf("identical copied log did not say the records cannot be told apart: %+v", record)
+		}
+		if record.SpanID != "" {
+			t.Fatalf("invented span id %q", record.SpanID)
+		}
+	}
+	assertCopyDestinations(t, logByBody(report, "cart ok"), ResultExported, map[string]string{
+		"logs/archive": ResultExported,
+		"logs/other":   ResultExported,
+	})
+}
+
+func assertCopyDestinations(t *testing.T, record LogResult, result string, want map[string]string) {
+	t.Helper()
+	if record.Result != result {
+		t.Fatalf("log %s = %+v", record.Body, record)
+	}
+	if len(record.Destinations) != len(want) {
+		t.Fatalf("log %s destinations = %+v, want %v", record.Body, record.Destinations, want)
+	}
+	for name, destResult := range want {
+		got := destLogByName(record, name)
+		if got.Result != destResult {
+			t.Fatalf("log %s destination %s = %+v", record.Body, name, record.Destinations)
+		}
 	}
 }
 
@@ -359,11 +634,23 @@ func TestPinnedCollectorLogsRouting(t *testing.T) {
 	}
 
 	copied := replayPinnedLogsRouting(t, bin.Path, filepath.Join("..", "..", "fixtures", "logs-route-copy", "collector.yaml"), filepath.Join("..", "..", "fixtures", "logs-route-copy", "capture.json"))
-	if logBodies(copied.Exports["logs/archive"])["payment failed"] != 1 || logBodies(copied.Exports["logs/errors"])["payment failed"] != 1 {
-		t.Fatalf("copy export archive=%v errors=%v", logBodies(copied.Exports["logs/archive"]), logBodies(copied.Exports["logs/errors"]))
+	if logBodies(copied.Exports["logs/archive"])["health check"] != 1 || logBodies(copied.Exports["logs/archive"])["cart ok"] != 1 || logBodies(copied.Exports["logs/archive"])["payment failed"] != 1 {
+		t.Fatalf("copy archive export = %v", logBodies(copied.Exports["logs/archive"]))
+	}
+	if logBodies(copied.Exports["logs/errors"])["payment failed"] != 1 || logBodies(copied.Exports["logs/errors"])["health check"] != 0 || logBodies(copied.Exports["logs/errors"])["cart ok"] != 0 {
+		t.Fatalf("copy errors export = %v", logBodies(copied.Exports["logs/errors"]))
+	}
+	if logBodies(copied.Exports["logs/other"])["health check"] != 1 || logBodies(copied.Exports["logs/other"])["cart ok"] != 1 || logBodies(copied.Exports["logs/other"])["payment failed"] != 0 {
+		t.Fatalf("copy other export = %v", logBodies(copied.Exports["logs/other"]))
 	}
 	if copyRouteHadLogRecord(copied.Hits) {
 		t.Fatalf("copy route() where true included log_record:\n%s", copied.Logs)
+	}
+	if !routeNamedForBody(copied.Hits, "payment failed", `log.body == "payment failed"`, true) {
+		t.Fatalf("Collector did not identify the payment copy condition:\n%s", copied.Logs)
+	}
+	if !routeNamedForBody(copied.Hits, "health check", `log.body == "payment failed"`, false) {
+		t.Fatalf("Collector did not identify the unmatched payment condition for health check:\n%s", copied.Logs)
 	}
 }
 

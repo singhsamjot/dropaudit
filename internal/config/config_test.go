@@ -493,6 +493,37 @@ func TestAcceptsOneLogsRoutingConnector(t *testing.T) {
 	}
 }
 
+func TestAcceptsLogsCopyRoute(t *testing.T) {
+	pipe, err := Load(filepath.Join("..", "..", "fixtures", "logs-route-copy", "collector.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !pipe.IsLogs() || pipe.Routing == nil || pipe.Routing.Connector != "routing" {
+		t.Fatalf("pipeline = %+v routing = %+v", pipe, pipe.Routing)
+	}
+	if pipe.Routing.Input != "logs/in" {
+		t.Fatalf("input = %s", pipe.Routing.Input)
+	}
+	if len(pipe.Routing.Destinations) != 3 {
+		t.Fatalf("destinations = %+v", pipe.Routing.Destinations)
+	}
+	dir := t.TempDir()
+	out, paths, err := pipe.ReplayRouting(0, pipe.Routing.FullDestCounts(), "127.0.0.1:4318", dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(out)
+	if !strings.Contains(text, "action: copy") {
+		t.Fatalf("replay dropped the copy action:\n%s", text)
+	}
+	if strings.Contains(text, "verbosity: basic") || strings.Contains(text, "exporters: [debug]") {
+		t.Fatalf("replay kept the original exporter:\n%s", text)
+	}
+	if paths["logs/archive"] == "" || paths["logs/errors"] == "" || paths["logs/other"] == "" {
+		t.Fatalf("export paths = %v", paths)
+	}
+}
+
 func TestRejectsUnsupportedLogsRoutingShapes(t *testing.T) {
 	cases := []struct {
 		name string
@@ -500,11 +531,6 @@ func TestRejectsUnsupportedLogsRoutingShapes(t *testing.T) {
 		body string
 		want string
 	}{
-		{
-			name: "copy",
-			path: filepath.Join("..", "..", "fixtures", "logs-route-copy", "collector.yaml"),
-			want: "logs action: copy",
-		},
 		{
 			name: "metadata",
 			path: filepath.Join("..", "..", "fixtures", "logs-route-metadata", "collector.yaml"),

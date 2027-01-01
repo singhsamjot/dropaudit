@@ -101,6 +101,7 @@ func runDemo(args []string) error {
 		{"Log that matches no route", "logs-route-unmatched", ""},
 		{"Routed log dropped by a destination filter", "logs-route-dest-filter", ""},
 		{"Two identical routed logs cannot be told apart", "logs-identical-routing", ""},
+		{"Copy route exports one log through more than one pipeline", "logs-route-copy", ""},
 	}
 	for _, c := range cases {
 		fmt.Printf("== %s ==\n", c.title)
