@@ -64,6 +64,104 @@ func TestFollowLogFatesNamesAFilterAfterARewriteWhenTheExportIsEmpty(t *testing.
 	}
 }
 
+func TestPairRewrittenPrefersSpanIDWhenBothRecordsCarryOne(t *testing.T) {
+	gone := []capture.LogRecord{
+		{Body: "health check", TimeUnixNano: "1", SpanID: "1111111111111111", Identity: "health-a"},
+		{Body: "health check", TimeUnixNano: "1", SpanID: "2222222222222222", Identity: "health-b"},
+		{Body: "cart ok", TimeUnixNano: "2", Identity: "cart"},
+	}
+	born := []capture.LogRecord{
+		{Body: "health check", TimeUnixNano: "1", SpanID: "2222222222222222", Identity: "health-b-rewritten"},
+		{Body: "health check", TimeUnixNano: "1", SpanID: "1111111111111111", Identity: "health-a-rewritten"},
+		{Body: "cart ok", TimeUnixNano: "2", Identity: "cart-rewritten"},
+	}
+	pairs, ambiguous := pairRewritten(gone, born)
+	if ambiguous {
+		t.Fatal("span ids and the cart body and time should pair these rewritten logs")
+	}
+	if pairs[0] != 1 || pairs[1] != 0 || pairs[2] != 2 {
+		t.Fatalf("pairs = %v", pairs)
+	}
+}
+
+func TestPairRewrittenUsesBodyAndTimeWhenThoseCanBeToldApart(t *testing.T) {
+	gone := []capture.LogRecord{
+		{Body: "health check", TimeUnixNano: "1", Identity: "health"},
+		{Body: "health check", TimeUnixNano: "1", Identity: "health"},
+		{Body: "cart ok", TimeUnixNano: "2", Identity: "cart"},
+	}
+	born := []capture.LogRecord{
+		{Body: "health check", TimeUnixNano: "1", Identity: "health-rewritten"},
+		{Body: "cart ok", TimeUnixNano: "2", Identity: "cart-rewritten"},
+		{Body: "health check", TimeUnixNano: "1", Identity: "health-rewritten"},
+	}
+	pairs, ambiguous := pairRewritten(gone, born)
+	if ambiguous {
+		t.Fatal("cart can be told apart by body and time")
+	}
+	if pairs[2] != 1 {
+		t.Fatalf("cart pair = %v", pairs)
+	}
+	if _, ok := pairs[0]; !ok {
+		t.Fatalf("identical health records were not kept as a group: %v", pairs)
+	}
+	if _, ok := pairs[1]; !ok {
+		t.Fatalf("identical health records were not kept as a group: %v", pairs)
+	}
+}
+
+func TestFollowLogFatesRewritesAttributesWithoutLogDedup(t *testing.T) {
+	records := []capture.LogRecord{
+		{Body: "health check", TimeUnixNano: "1", Identity: "health", Attributes: map[string]string{"http.route": "/health"}},
+		{Body: "health check", TimeUnixNano: "1", Identity: "health", Attributes: map[string]string{"http.route": "/health"}},
+		{Body: "cart ok", TimeUnixNano: "2", Identity: "cart", Attributes: map[string]string{"http.route": "/cart"}},
+	}
+	prefixes := [][]capture.LogRecord{
+		records,
+		{
+			{Body: "health check", TimeUnixNano: "1", Identity: "health-rewritten", Attributes: map[string]string{"http.route": "/rewritten"}},
+			{Body: "health check", TimeUnixNano: "1", Identity: "health-rewritten", Attributes: map[string]string{"http.route": "/rewritten"}},
+			{Body: "cart ok", TimeUnixNano: "2", Identity: "cart-rewritten", Attributes: map[string]string{"http.route": "/rewritten"}},
+		},
+	}
+	fates := followLogFates(records, prefixes, []string{"attributes/route"})
+	for i, fate := range fates {
+		if fate.DropProcessor != "" || fate.Ambiguous {
+			t.Fatalf("fate %d = %+v", i, fate)
+		}
+		if fate.Current.Attributes["http.route"] != "/rewritten" {
+			t.Fatalf("fate %d = %+v", i, fate)
+		}
+	}
+}
+
+func TestFollowLogFatesNamesAFilterAfterAnAttributesRewrite(t *testing.T) {
+	records := []capture.LogRecord{
+		{Body: "health check", TimeUnixNano: "1", Identity: "health", Attributes: map[string]string{"http.route": "/health"}},
+		{Body: "health check", TimeUnixNano: "1", Identity: "health", Attributes: map[string]string{"http.route": "/health"}},
+		{Body: "cart ok", TimeUnixNano: "2", Identity: "cart", Attributes: map[string]string{"http.route": "/cart"}},
+	}
+	prefixes := [][]capture.LogRecord{
+		records,
+		{
+			{Body: "health check", TimeUnixNano: "1", Identity: "health-rewritten", Attributes: map[string]string{"http.route": "/rewritten"}},
+			{Body: "health check", TimeUnixNano: "1", Identity: "health-rewritten", Attributes: map[string]string{"http.route": "/rewritten"}},
+			{Body: "cart ok", TimeUnixNano: "2", Identity: "cart-rewritten", Attributes: map[string]string{"http.route": "/rewritten"}},
+		},
+		{
+			{Body: "health check", TimeUnixNano: "1", Identity: "health-rewritten", Attributes: map[string]string{"http.route": "/rewritten"}},
+			{Body: "health check", TimeUnixNano: "1", Identity: "health-rewritten", Attributes: map[string]string{"http.route": "/rewritten"}},
+		},
+	}
+	fates := followLogFates(records, prefixes, []string{"attributes/route", "filter/cart"})
+	if fates[2].DropProcessor != "filter/cart" {
+		t.Fatalf("cart drop processor = %q", fates[2].DropProcessor)
+	}
+	if fates[0].DropProcessor != "" || fates[1].DropProcessor != "" {
+		t.Fatalf("health fates = %+v %+v", fates[0], fates[1])
+	}
+}
+
 func TestIdenticalRewrittenLogsStayIndistinguishable(t *testing.T) {
 	gone := []capture.LogRecord{
 		{Body: "health check", TimeUnixNano: "1", Identity: "same"},

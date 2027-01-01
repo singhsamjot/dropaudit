@@ -73,6 +73,11 @@ func applyLogPrefix(fates *[]logFate, next []capture.LogRecord, processor string
 		gone[i] = (*fates)[idx].Current
 	}
 	pairs, ambiguous := pairRewritten(gone, born)
+	usedBorn := map[int]bool{}
+	for _, bi := range pairs {
+		usedBorn[bi] = true
+	}
+	leftoverBorn := len(born) - len(usedBorn)
 	for gi, idx := range goneIdx {
 		fate := &(*fates)[idx]
 		if bi, ok := pairs[gi]; ok {
@@ -80,7 +85,7 @@ func applyLogPrefix(fates *[]logFate, next []capture.LogRecord, processor string
 			fate.Rewriters = append(fate.Rewriters, processor)
 			continue
 		}
-		if ambiguous && len(born) > 0 {
+		if ambiguous && leftoverBorn > 0 {
 			fate.Ambiguous = true
 			fate.Rewriters = append(fate.Rewriters, processor)
 			continue
@@ -123,62 +128,148 @@ func recordWithIdentity(records []capture.LogRecord, identity string, n int) cap
 	return records[0]
 }
 
+// pairRewritten pairs capture records whose identity left a prefix export
+// with leftover records that prefix wrote. Pairing prefers a span id when
+// both records carry one, then body and time when those can be told apart.
+// Identical leftovers can stay a group. The command does not invent a log
+// identity.
 func pairRewritten(gone, born []capture.LogRecord) (map[int]int, bool) {
 	pairs := map[int]int{}
 	if len(gone) == 0 || len(born) == 0 {
 		return pairs, false
 	}
-	if pairByUniqueKey(gone, born, pairs, func(r capture.LogRecord) string { return r.SpanID }) {
+	usedGone := make([]bool, len(gone))
+	usedBorn := make([]bool, len(born))
+	pairUniquePartial(gone, born, usedGone, usedBorn, pairs, logSpanPairKey)
+	pairUniquePartial(gone, born, usedGone, usedBorn, pairs, logBodyTimePairKey)
+	pairUniquePartial(gone, born, usedGone, usedBorn, pairs, logTimePairKey)
+	pairUniquePartial(gone, born, usedGone, usedBorn, pairs, logBodyPairKey)
+	pairRemainingLogGroups(gone, born, usedGone, usedBorn, pairs)
+
+	remainGone := unusedLogIndexes(usedGone)
+	remainBorn := unusedLogIndexes(usedBorn)
+	if len(remainGone) == 0 {
 		return pairs, false
 	}
-	if pairByUniqueKey(gone, born, pairs, func(r capture.LogRecord) string { return r.TimeUnixNano }) {
+	if len(remainGone) == 1 && len(remainBorn) == 1 {
+		pairs[remainGone[0]] = remainBorn[0]
 		return pairs, false
 	}
-	if pairByUniqueKey(gone, born, pairs, func(r capture.LogRecord) string { return r.Body }) {
-		return pairs, false
-	}
-	if len(gone) == len(born) && sameLogIdentity(gone) && sameLogIdentity(born) {
-		for i := range gone {
-			pairs[i] = i
+	if len(remainGone) == len(remainBorn) && sameLogIdentity(recordsAt(gone, remainGone)) && sameLogIdentity(recordsAt(born, remainBorn)) {
+		for i, gi := range remainGone {
+			pairs[gi] = remainBorn[i]
 		}
 		return pairs, false
 	}
-	if len(gone) == 1 && len(born) == 1 {
-		pairs[0] = 0
+	if len(remainBorn) == 0 {
 		return pairs, false
 	}
 	return pairs, true
 }
 
-func pairByUniqueKey(gone, born []capture.LogRecord, pairs map[int]int, key func(capture.LogRecord) string) bool {
-	goneKeys := map[string]int{}
+func logSpanPairKey(record capture.LogRecord) string {
+	return record.SpanID
+}
+
+func logBodyTimePairKey(record capture.LogRecord) string {
+	if record.Body == "" || record.TimeUnixNano == "" {
+		return ""
+	}
+	return record.Body + "\x00" + record.TimeUnixNano
+}
+
+func logTimePairKey(record capture.LogRecord) string {
+	return record.TimeUnixNano
+}
+
+func logBodyPairKey(record capture.LogRecord) string {
+	return record.Body
+}
+
+func logRewriteGroupKey(record capture.LogRecord) string {
+	return record.Body + "\x00" + record.TimeUnixNano + "\x00" + record.SpanID + "\x00" + record.TraceID
+}
+
+func pairUniquePartial(gone, born []capture.LogRecord, usedGone, usedBorn []bool, pairs map[int]int, key func(capture.LogRecord) string) {
+	goneKeys := map[string][]int{}
 	bornKeys := map[string][]int{}
-	for _, record := range gone {
+	for i, record := range gone {
+		if usedGone[i] {
+			continue
+		}
 		k := key(record)
 		if k == "" {
-			return false
+			continue
 		}
-		goneKeys[k]++
+		goneKeys[k] = append(goneKeys[k], i)
 	}
 	for i, record := range born {
+		if usedBorn[i] {
+			continue
+		}
 		k := key(record)
 		if k == "" {
-			return false
+			continue
 		}
 		bornKeys[k] = append(bornKeys[k], i)
 	}
-	for k, n := range goneKeys {
-		if n != 1 || len(bornKeys[k]) != 1 {
-			return false
+	for k, gis := range goneKeys {
+		bis := bornKeys[k]
+		if len(gis) != 1 || len(bis) != 1 {
+			continue
+		}
+		pairs[gis[0]] = bis[0]
+		usedGone[gis[0]] = true
+		usedBorn[bis[0]] = true
+	}
+}
+
+func pairRemainingLogGroups(gone, born []capture.LogRecord, usedGone, usedBorn []bool, pairs map[int]int) {
+	goneGroups := map[string][]int{}
+	bornGroups := map[string][]int{}
+	for i, record := range gone {
+		if usedGone[i] {
+			continue
+		}
+		k := logRewriteGroupKey(record)
+		goneGroups[k] = append(goneGroups[k], i)
+	}
+	for i, record := range born {
+		if usedBorn[i] {
+			continue
+		}
+		k := logRewriteGroupKey(record)
+		bornGroups[k] = append(bornGroups[k], i)
+	}
+	for k, gis := range goneGroups {
+		bis := bornGroups[k]
+		if len(gis) == 0 || len(gis) != len(bis) {
+			continue
+		}
+		for i, gi := range gis {
+			pairs[gi] = bis[i]
+			usedGone[gi] = true
+			usedBorn[bis[i]] = true
 		}
 	}
-	if len(goneKeys) != len(gone) {
-		return false
+}
+
+func unusedLogIndexes(used []bool) []int {
+	var out []int
+	for i, taken := range used {
+		if !taken {
+			out = append(out, i)
+		}
 	}
-	for i, record := range gone {
-		pairs[i] = bornKeys[key(record)][0]
+	return out
+}
+
+func recordsAt(records []capture.LogRecord, idxs []int) []capture.LogRecord {
+	out := make([]capture.LogRecord, len(idxs))
+	for i, idx := range idxs {
+		out[i] = records[idx]
 	}
-	return len(pairs) == len(gone)
+	return out
 }
 
 func sameLogIdentity(records []capture.LogRecord) bool {

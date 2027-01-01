@@ -1,0 +1,28 @@
+receivers:
+  otlp:
+    protocols:
+      http:
+        endpoint: 127.0.0.1:4318
+
+processors:
+  attributes/route:
+    actions:
+      - key: http.route
+        value: /rewritten
+        action: upsert
+  filter/cart:
+    error_mode: ignore
+    logs:
+      log_record:
+        - 'body == "cart ok"'
+
+exporters:
+  debug:
+    verbosity: basic
+
+service:
+  pipelines:
+    logs:
+      receivers: [otlp]
+      processors: [attributes/route, filter/cart]
+      exporters: [debug]

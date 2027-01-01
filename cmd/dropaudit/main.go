@@ -161,6 +161,14 @@ func runDemo(args []string) error {
 		{"Input log_dedup then a destination cart rewrite is reported from that export", "logs-log-dedup-route-input-transform", ""},
 		{"Input log_dedup then a destination health filter names the filter", "logs-log-dedup-route-input-filter", ""},
 		{"Input log_dedup then a destination cart rewrite then a filter names the filter", "logs-log-dedup-route-input-transform-filter", ""},
+		{"Attributes rewrite of logs with distinct span ids is reported from the export", "logs-distinct-span-ids-attributes", ""},
+		{"Attributes rewrite then a cart filter names the filter for logs with distinct span ids", "logs-distinct-span-ids-attributes-filter", ""},
+		{"Attributes rewrite of identical logs is reported from the export", "logs-identical-attributes", ""},
+		{"Attributes rewrite then a cart filter names the filter", "logs-identical-attributes-filter", ""},
+		{"groupbyattrs rewrite of identical logs is reported from the export", "logs-identical-groupbyattrs", ""},
+		{"groupbyattrs rewrite then a health filter names the filter", "logs-identical-groupbyattrs-filter", ""},
+		{"Resource rewrite of identical logs is reported from the export", "logs-identical-resource", ""},
+		{"Resource rewrite then a health filter names the filter", "logs-identical-resource-filter", ""},
 	}
 	for _, c := range cases {
 		fmt.Printf("== %s ==\n", c.title)
