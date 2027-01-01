@@ -65,7 +65,7 @@ func applySpanPrefix(fates *[]spanFate, next []capture.Span, processor string) {
 	for i, idx := range goneIdx {
 		gone[i] = (*fates)[idx].Current
 	}
-	collapsed := collapseSpanGroups(gone, born)
+	collapsed := collapseSpanGroups(gone, born, next)
 	remainGone := make([]int, 0, len(goneIdx))
 	remainGoneSpans := make([]capture.Span, 0, len(goneIdx))
 	usedBorn := map[int]bool{}
@@ -129,25 +129,26 @@ func followCollapsedSpans(fates *[]spanFate, next []capture.Span, used, matched 
 
 // collapsedSummaryIndex finds the summary span this prefix exported for a
 // collapsed leaf. span_pruning mints a new summary span id on each replay, so
-// later prefixes are followed by the parent and the attributes that summary
-// kept, not by a span id from an earlier prefix.
+// later prefixes are followed by the parent this export carried and the
+// attributes that summary kept, not by a span id from an earlier prefix.
 func collapsedSummaryIndex(next []capture.Span, current capture.Span) int {
-	return matchingSummaryIndex(next, current)
+	return matchingSummaryIndex(next, next, current)
 }
 
 // collapseSpanGroups records a many-to-one replacement observed in this prefix
 // export. Similar leaf spans that left, plus a summary span this export carried
 // for that parent and the attributes that summary kept, are a collapse. Two
-// summaries with the same name stay two groups. The command does not
-// reimplement the prune and does not invent a span id.
-func collapseSpanGroups(gone, born []capture.Span) map[int]int {
+// summaries with the same name stay two groups. A capture parent id that this
+// Collector replaced is not a reason to refuse that pairing. The command does
+// not reimplement the prune and does not invent a span id.
+func collapseSpanGroups(gone, born, next []capture.Span) map[int]int {
 	out := map[int]int{}
 	if len(gone) < 2 || len(born) == 0 {
 		return out
 	}
 	groups := map[int][]int{}
 	for gi, leaf := range gone {
-		bi := matchingSummaryIndex(born, leaf)
+		bi := matchingSummaryIndex(born, next, leaf)
 		if bi < 0 {
 			continue
 		}
@@ -164,7 +165,7 @@ func collapseSpanGroups(gone, born []capture.Span) map[int]int {
 	return out
 }
 
-func matchingSummaryIndex(candidates []capture.Span, span capture.Span) int {
+func matchingSummaryIndex(candidates, present []capture.Span, span capture.Span) int {
 	if span.TraceID == "" || span.Name == "" {
 		return -1
 	}
@@ -175,12 +176,13 @@ func matchingSummaryIndex(candidates []capture.Span, span capture.Span) int {
 			break
 		}
 	}
+	requireParent := parentStillPresent(present, span.ParentSpanID)
 	found := -1
 	for j, candidate := range candidates {
 		if preferSummary && !isSummarySpan(candidate) {
 			continue
 		}
-		if !summaryMatchesCollapsedSpan(span, candidate) {
+		if !summaryMatchesCollapsedSpan(span, candidate, requireParent) {
 			continue
 		}
 		if found >= 0 {
@@ -191,6 +193,21 @@ func matchingSummaryIndex(candidates []capture.Span, span capture.Span) int {
 	return found
 }
 
+// parentStillPresent reports whether this export still carried the capture
+// parent. A parent id that this Collector replaced is not, by itself, a reason
+// to refuse pairing a collapsed leaf to the summary this export carried.
+func parentStillPresent(present []capture.Span, parentID string) bool {
+	if parentID == "" {
+		return false
+	}
+	for _, span := range present {
+		if span.SpanID == parentID {
+			return true
+		}
+	}
+	return false
+}
+
 func isSummarySpan(span capture.Span) bool {
 	if span.Attributes == nil {
 		return false
@@ -198,11 +215,11 @@ func isSummarySpan(span capture.Span) bool {
 	return span.Attributes["aggregation.is_summary"] == "true"
 }
 
-func summaryMatchesCollapsedSpan(span, candidate capture.Span) bool {
+func summaryMatchesCollapsedSpan(span, candidate capture.Span, requireParent bool) bool {
 	if candidate.TraceID != span.TraceID || candidate.Name != span.Name {
 		return false
 	}
-	if span.ParentSpanID != "" && candidate.ParentSpanID != "" && span.ParentSpanID != candidate.ParentSpanID {
+	if requireParent && span.ParentSpanID != "" && candidate.ParentSpanID != "" && span.ParentSpanID != candidate.ParentSpanID {
 		return false
 	}
 	return keptAttributesMatch(span, candidate)

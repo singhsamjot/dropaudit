@@ -477,6 +477,110 @@ func TestFollowSpanFatesPairsCollapsedLeavesByParentWhenSummariesShareAName(t *t
 	}
 }
 
+func TestFollowSpanFatesPairsCollapsedLeavesWhenTheParentWasAlsoReplaced(t *testing.T) {
+	spans := twoHandlerParents()
+	prefixes := [][]capture.Span{
+		spans,
+		{
+			{TraceID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", SpanID: "1111111111111111", Name: "GET /checkout"},
+			summaryHandler("bbbbbbbbbbbbbbbb", "1111111111111111"),
+			summarySELECTOn("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "cccccccccccccccc", "bbbbbbbbbbbbbbbb", "SELECT 1"),
+		},
+	}
+	fates := followSpanFates(spans, prefixes, []string{"span_pruning"})
+	if fates[0].Collapsed || fates[0].DropProcessor != "" || fates[0].Current.SpanID != "1111111111111111" {
+		t.Fatalf("root fate = %+v", fates[0])
+	}
+	for _, fate := range fates[1:3] {
+		if !fate.Collapsed || fate.Ambiguous || len(fate.Rewriters) != 0 {
+			t.Fatalf("collapsed parent fate = %+v", fate)
+		}
+		if fate.Current.SpanID != "bbbbbbbbbbbbbbbb" || fate.Current.Name != "handler" {
+			t.Fatalf("parent paired to %+v", fate.Current)
+		}
+	}
+	for _, fate := range fates[3:] {
+		if !fate.Collapsed {
+			t.Fatalf("leaf was not collapsed: %+v", fate)
+		}
+		if fate.Ambiguous || len(fate.Rewriters) != 0 {
+			t.Fatalf("collapsed leaf was treated as rewritten: %+v", fate)
+		}
+		if fate.Current.SpanID != "cccccccccccccccc" || fate.Current.ParentSpanID != "bbbbbbbbbbbbbbbb" {
+			t.Fatalf("leaf %s paired to %+v", fate.Capture.SpanID, fate.Current)
+		}
+		if fate.Capture.SpanID == "cccccccccccccccc" {
+			t.Fatalf("invented capture span id: %+v", fate)
+		}
+	}
+}
+
+func TestFollowSpanFatesKeepsCollapsedLeavesOnSpanPruningWhenAFilterOmitsTheSummaryParent(t *testing.T) {
+	spans := twoHandlerParents()
+	prefixes := [][]capture.Span{
+		spans,
+		{
+			{TraceID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", SpanID: "1111111111111111", Name: "GET /checkout"},
+			summaryHandler("bbbbbbbbbbbbbbbb", "1111111111111111"),
+			summarySELECTOn("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "cccccccccccccccc", "bbbbbbbbbbbbbbbb", "SELECT 1"),
+		},
+		{
+			{TraceID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", SpanID: "1111111111111111", Name: "GET /checkout"},
+			summarySELECTOn("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "dddddddddddddddd", "bbbbbbbbbbbbbbbb", "SELECT 1"),
+		},
+	}
+	fates := followSpanFates(spans, prefixes, []string{"span_pruning", "filter/handler"})
+	if fates[0].DropProcessor != "" {
+		t.Fatalf("root drop processor = %q", fates[0].DropProcessor)
+	}
+	for _, fate := range fates[1:3] {
+		if fate.DropProcessor != "filter/handler" {
+			t.Fatalf("collapsed parent drop processor = %q", fate.DropProcessor)
+		}
+	}
+	for _, fate := range fates[3:] {
+		if fate.DropProcessor != "" || !fate.Collapsed {
+			t.Fatalf("collapsed leaf fate = %+v", fate)
+		}
+		if fate.Current.Name != "SELECT" {
+			t.Fatalf("summary name = %q", fate.Current.Name)
+		}
+	}
+}
+
+func TestFollowSpanFatesKeepsASurvivingParentAndPairsItsCollapsedLeaves(t *testing.T) {
+	spans := []capture.Span{
+		{TraceID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", SpanID: "1111111111111111", Name: "GET /checkout"},
+		{TraceID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", SpanID: "aaaaaaaaaaaaaaa1", ParentSpanID: "1111111111111111", Name: "handler"},
+	}
+	for _, id := range []string{"0000000000000002", "0000000000000003", "0000000000000004", "0000000000000005", "0000000000000006"} {
+		spans = append(spans, leafSELECT("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", id, "aaaaaaaaaaaaaaa1", "SELECT 1"))
+	}
+	prefixes := [][]capture.Span{
+		spans,
+		{
+			{TraceID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", SpanID: "1111111111111111", Name: "GET /checkout"},
+			{TraceID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", SpanID: "aaaaaaaaaaaaaaa1", ParentSpanID: "1111111111111111", Name: "handler"},
+			summarySELECTOn("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbb", "aaaaaaaaaaaaaaa1", "SELECT 1"),
+		},
+	}
+	fates := followSpanFates(spans, prefixes, []string{"span_pruning"})
+	if fates[0].DropProcessor != "" || fates[0].Current.SpanID != "1111111111111111" {
+		t.Fatalf("root fate = %+v", fates[0])
+	}
+	if fates[1].Collapsed || fates[1].DropProcessor != "" || fates[1].Current.SpanID != "aaaaaaaaaaaaaaa1" {
+		t.Fatalf("parent fate = %+v", fates[1])
+	}
+	for _, fate := range fates[2:] {
+		if !fate.Collapsed || fate.Ambiguous || len(fate.Rewriters) != 0 {
+			t.Fatalf("collapsed leaf fate = %+v", fate)
+		}
+		if fate.Current.ParentSpanID != "aaaaaaaaaaaaaaa1" {
+			t.Fatalf("leaf %s paired to %+v", fate.Capture.SpanID, fate.Current)
+		}
+	}
+}
+
 func TestFollowSpanFatesDoesNotPairADroppedParentWithTheSummarySpan(t *testing.T) {
 	spans := []capture.Span{
 		{TraceID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", SpanID: "1111111111111111", Name: "GET /checkout"},
@@ -559,6 +663,34 @@ func TestFollowSpanFatesPairsATraceIDRewriteBySpanID(t *testing.T) {
 	}
 	if fates[1].Current.SpanID != "2222222222222222" || len(fates[1].Rewriters) != 0 {
 		t.Fatalf("cart fate = %+v", fates[1])
+	}
+}
+
+func twoHandlerParents() []capture.Span {
+	spans := []capture.Span{
+		{TraceID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", SpanID: "1111111111111111", Name: "GET /checkout"},
+		{TraceID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", SpanID: "aaaaaaaaaaaaaaa1", ParentSpanID: "1111111111111111", Name: "handler"},
+		{TraceID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", SpanID: "aaaaaaaaaaaaaaa2", ParentSpanID: "1111111111111111", Name: "handler"},
+	}
+	for _, id := range []string{"0000000000000002", "0000000000000003", "0000000000000004", "0000000000000005", "0000000000000006"} {
+		spans = append(spans, leafSELECT("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", id, "aaaaaaaaaaaaaaa1", "SELECT 1"))
+	}
+	for _, id := range []string{"0000000000000007", "0000000000000008", "0000000000000009", "000000000000000a", "000000000000000b"} {
+		spans = append(spans, leafSELECT("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", id, "aaaaaaaaaaaaaaa2", "SELECT 1"))
+	}
+	return spans
+}
+
+func summaryHandler(id, parent string) capture.Span {
+	return capture.Span{
+		TraceID:      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+		SpanID:       id,
+		ParentSpanID: parent,
+		Name:         "handler",
+		Attributes: map[string]string{
+			"aggregation.is_summary": "true",
+			"aggregation.span_count": "2",
+		},
 	}
 }
 
