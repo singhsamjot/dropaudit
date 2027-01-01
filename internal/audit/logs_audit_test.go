@@ -288,6 +288,110 @@ func TestDestinationLogDedupReportsFromThatExport(t *testing.T) {
 	}
 }
 
+func TestLogDedupThenTransformRewriteIsNotADrop(t *testing.T) {
+	report := runFixture(t, "logs-log-dedup-transform", nil)
+	if len(report.Logs) != 3 {
+		t.Fatalf("logs = %+v", report.Logs)
+	}
+	cart := logByBody(report, "cart ok")
+	if cart.Result != ResultRewritten {
+		t.Fatalf("cart log = %+v", cart)
+	}
+	if cart.Result == ResultDropped {
+		t.Fatal("rewritten cart log was reported as dropped")
+	}
+	if cart.Processor != "log_dedup,transform/cart" {
+		t.Fatalf("cart processor = %q", cart.Processor)
+	}
+	if !strings.Contains(cart.Detail, "body=rewritten") {
+		t.Fatalf("rewritten fields = %q", cart.Detail)
+	}
+	for _, body := range []string{"health check", "payment failed"} {
+		record := logByBody(report, body)
+		if record.Result != ResultRewritten || record.Processor != "log_dedup" {
+			t.Fatalf("%s = %+v", body, record)
+		}
+	}
+}
+
+func TestLogDedupThenAttributesRewriteIsNotADrop(t *testing.T) {
+	report := runFixture(t, "logs-log-dedup-attributes", nil)
+	health := logsByBody(report, "health check")
+	if len(health) != 2 {
+		t.Fatalf("health logs = %+v", health)
+	}
+	for _, record := range health {
+		if record.Result != ResultRewritten {
+			t.Fatalf("health log = %+v", record)
+		}
+		if record.Result == ResultDropped {
+			t.Fatal("rewritten health log was reported as dropped")
+		}
+		if record.Processor != "log_dedup,attributes/route" {
+			t.Fatalf("health processor = %q", record.Processor)
+		}
+		if !strings.Contains(record.Detail, "http.route=/rewritten") {
+			t.Fatalf("rewritten fields = %q", record.Detail)
+		}
+	}
+	cart := logByBody(report, "cart ok")
+	if cart.Result != ResultRewritten || cart.Processor != "log_dedup,attributes/route" {
+		t.Fatalf("cart log = %+v", cart)
+	}
+	if cart.Result == ResultDropped {
+		t.Fatal("rewritten cart log was reported as dropped")
+	}
+}
+
+func TestDestinationLogDedupThenTransformRewriteIsNotADrop(t *testing.T) {
+	report := runFixture(t, "logs-log-dedup-route-transform", nil)
+	cart := logByBody(report, "cart ok")
+	if cart.Result != ResultRewritten {
+		t.Fatalf("cart log = %+v", cart)
+	}
+	if cart.Result == ResultDropped {
+		t.Fatal("rewritten destination cart log was reported as dropped")
+	}
+	dest := destLogByName(cart, "logs/app")
+	if dest.Result != ResultRewritten {
+		t.Fatalf("cart destinations = %+v", cart.Destinations)
+	}
+	if dest.Processor != "log_dedup,transform/cart" {
+		t.Fatalf("cart destination processor = %+v", dest)
+	}
+	for _, record := range logsByBody(report, "health check") {
+		if record.Result != ResultRewritten {
+			t.Fatalf("health log = %+v", record)
+		}
+		if destLogByName(record, "logs/app").Result != ResultRewritten {
+			t.Fatalf("health destinations = %+v", record.Destinations)
+		}
+	}
+}
+
+func TestLogDedupThenTransformThenFilterNamesTheFilter(t *testing.T) {
+	report := runFixture(t, "logs-log-dedup-transform-filter", nil)
+	cart := logByBody(report, "cart ok")
+	if cart.Result != ResultDropped {
+		t.Fatalf("cart log = %+v", cart)
+	}
+	if cart.Result == ResultRewritten {
+		t.Fatal("filtered rewritten cart log was reported as rewritten")
+	}
+	if cart.Processor != "filter/rewritten" {
+		t.Fatalf("cart processor = %q", cart.Processor)
+	}
+	if cart.Condition != `body == "rewritten"` {
+		t.Fatalf("cart condition = %q", cart.Condition)
+	}
+	for _, body := range []string{"health check", "payment failed"} {
+		record := logByBody(report, body)
+		if record.Result != ResultRewritten || record.Processor != "log_dedup" {
+			t.Fatalf("%s = %+v", body, record)
+		}
+	}
+}
+
 func TestDestinationLogDedupThenFilterNamesTheFilter(t *testing.T) {
 	report := runFixture(t, "logs-log-dedup-route-filter", nil)
 	health := logsByBody(report, "health check")

@@ -153,6 +153,10 @@ func runDemo(args []string) error {
 		{"log_dedup then a health filter names the filter for a distinct health log", "logs-log-dedup-distinct-filter", ""},
 		{"Destination log_dedup reports identical health logs from that export", "logs-log-dedup-route", ""},
 		{"Destination log_dedup then a health filter names the filter", "logs-log-dedup-route-filter", ""},
+		{"log_dedup then a cart rewrite is reported from the export", "logs-log-dedup-transform", ""},
+		{"log_dedup then an attributes rewrite is reported from the export", "logs-log-dedup-attributes", ""},
+		{"Destination log_dedup then a cart rewrite is reported from that export", "logs-log-dedup-route-transform", ""},
+		{"log_dedup then a cart rewrite then a filter names the filter", "logs-log-dedup-transform-filter", ""},
 	}
 	for _, c := range cases {
 		fmt.Printf("== %s ==\n", c.title)
