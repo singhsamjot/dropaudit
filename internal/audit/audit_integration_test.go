@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/singhsamjot/dropaudit/internal/capture"
@@ -1019,6 +1020,129 @@ func TestTracesCollidingRewriteThenRouteSpanIDStillExplainsTheCaptureSpan(t *tes
 	}
 	if cart.Spans[0].Result != ResultExported || cart.Spans[0].Name != "GET /cart" {
 		t.Fatalf("capture cart span = %+v", cart.Spans[0])
+	}
+}
+
+func TestSpanPruningKeepsTheParentAndDoesNotRewriteCollapsedLeaves(t *testing.T) {
+	report := runFixture(t, "span-pruning", nil)
+	got := bySpan(report)
+	parent := got["1111111111111111"]
+	if parent.Result != ResultExported {
+		t.Fatalf("parent span = %+v", parent)
+	}
+	for _, id := range []string{"0000000000000002", "0000000000000003", "0000000000000004", "0000000000000005", "0000000000000006"} {
+		leaf := got[id]
+		if leaf.Result != ResultDropped || leaf.Processor != "span_pruning" {
+			t.Fatalf("collapsed leaf %s = %+v", id, leaf)
+		}
+		if leaf.Result == ResultRewritten {
+			t.Fatalf("collapsed leaf %s was reported as rewritten", id)
+		}
+	}
+}
+
+func TestSpanPruningCollapsedLeafSpanIDExplainsTheCaptureSpan(t *testing.T) {
+	report := runFixture(t, "span-pruning", []string{"0000000000000002"})
+	if len(report.Spans) != 1 {
+		t.Fatalf("spans = %+v", report.Spans)
+	}
+	got := report.Spans[0]
+	if got.Result != ResultDropped || got.Processor != "span_pruning" {
+		t.Fatalf("collapsed leaf = %+v", got)
+	}
+}
+
+func TestSpanPruningSummarySpanIDStaysNotInCapture(t *testing.T) {
+	bin := requireCollector(t)
+	root := filepath.Join("..", "..", "fixtures", "span-pruning")
+	pipe, err := config.Load(filepath.Join(root, "collector.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	captureFile, err := capture.LoadCapture(filepath.Join(root, "capture.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	payloads := make([][]byte, len(captureFile.Docs))
+	for i, doc := range captureFile.Docs {
+		payloads[i] = doc
+	}
+	full, err := collector.Replay(context.Background(), bin, pipe, len(pipe.Processors), payloads)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var summaryID string
+	for _, span := range full.ExportedSpans {
+		if span.Name == "SELECT" {
+			if span.SpanID == "0000000000000002" || span.SpanID == "0000000000000003" || span.SpanID == "0000000000000004" || span.SpanID == "0000000000000005" || span.SpanID == "0000000000000006" {
+				t.Fatalf("original SELECT span id stayed in the export: %+v", span)
+			}
+			summaryID = span.SpanID
+		}
+	}
+	if summaryID == "" {
+		t.Fatal("this Collector did not export a summary SELECT span")
+	}
+	report := runFixture(t, "span-pruning", []string{summaryID})
+	if len(report.Spans) != 1 {
+		t.Fatalf("spans = %+v", report.Spans)
+	}
+	if report.Spans[0].Result != ResultNotInCapture {
+		t.Fatalf("summary span id = %+v", report.Spans[0])
+	}
+}
+
+func TestSpanPruningThenSelectFilterNamesTheFilter(t *testing.T) {
+	report := runFixture(t, "span-pruning-filter-select", nil)
+	got := bySpan(report)
+	parent := got["1111111111111111"]
+	if parent.Result != ResultExported {
+		t.Fatalf("parent span = %+v", parent)
+	}
+	for _, id := range []string{"0000000000000002", "0000000000000003", "0000000000000004", "0000000000000005", "0000000000000006"} {
+		leaf := got[id]
+		if leaf.Result != ResultDropped || leaf.Processor != "filter/select" {
+			t.Fatalf("collapsed leaf %s = %+v", id, leaf)
+		}
+		if leaf.Condition != "" && leaf.Condition != `name == "SELECT"` {
+			t.Fatalf("collapsed leaf %s condition = %q", id, leaf.Condition)
+		}
+	}
+}
+
+func TestSpanPruningThenCheckoutFilterNamesTheFilter(t *testing.T) {
+	report := runFixture(t, "span-pruning-filter-checkout", nil)
+	got := bySpan(report)
+	parent := got["1111111111111111"]
+	if parent.Result != ResultDropped || parent.Processor != "filter/checkout" {
+		t.Fatalf("parent span = %+v", parent)
+	}
+	if parent.Result == ResultRewritten {
+		t.Fatal("dropped parent was reported as rewritten")
+	}
+	if parent.Detail != "" && strings.Contains(parent.Detail, "span=") {
+		t.Fatalf("dropped parent invented a rewritten span id: %+v", parent)
+	}
+	for _, id := range []string{"0000000000000002", "0000000000000003", "0000000000000004", "0000000000000005", "0000000000000006"} {
+		leaf := got[id]
+		if leaf.Result != ResultDropped || leaf.Processor != "span_pruning" {
+			t.Fatalf("collapsed leaf %s = %+v", id, leaf)
+		}
+	}
+}
+
+func TestSpanPruningBelowThresholdKeepsOriginalLeavesExported(t *testing.T) {
+	report := runFixture(t, "span-pruning-below-threshold", nil)
+	got := bySpan(report)
+	parent := got["1111111111111111"]
+	if parent.Result != ResultExported {
+		t.Fatalf("parent span = %+v", parent)
+	}
+	for _, id := range []string{"0000000000000002", "0000000000000003"} {
+		leaf := got[id]
+		if leaf.Result != ResultExported {
+			t.Fatalf("below-threshold leaf %s = %+v", id, leaf)
+		}
 	}
 }
 

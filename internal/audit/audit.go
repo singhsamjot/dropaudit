@@ -198,6 +198,9 @@ func attributeSpan(span capture.Span, pipe *config.Pipeline, prefixExport []map[
 	if full != nil {
 		exported = full.ExportedSpans
 	}
+	if fate.Collapsed {
+		return attribute(span, pipe, prefixExport, full, scan, fate)
+	}
 	match := exportedSpanMatch(exported, matchSpan, siblings)
 	if fate.DropProcessor == "" && match.Found && !match.Ambiguous && !(fate.Seen && len(fate.Rewriters) > 0 && spanIdentityChanged(span, fate.Current)) {
 		return SpanResult{
@@ -211,15 +214,18 @@ func attributeSpan(span capture.Span, pipe *config.Pipeline, prefixExport []map[
 		return indistinguishableSpanResult(span, exported, siblings, pipe, prefixExport, full, scan, fate)
 	}
 	if (fate.Seen && fate.Ambiguous) || match.Ambiguous {
-		return SpanResult{
-			TraceID:   span.TraceID,
-			SpanID:    span.SpanID,
-			Name:      span.Name,
-			Result:    ResultRewritten,
-			Processor: rewriteProcessors(fate.Rewriters),
-			Cause:     CauseUnknown,
-			Detail:    indistinguishableSpanDetail(),
+		if ambiguousSpanSurvivorExported(exported, span, fate, siblings) {
+			return SpanResult{
+				TraceID:   span.TraceID,
+				SpanID:    span.SpanID,
+				Name:      span.Name,
+				Result:    ResultRewritten,
+				Processor: rewriteProcessors(fate.Rewriters),
+				Cause:     CauseUnknown,
+				Detail:    indistinguishableSpanDetail(),
+			}
 		}
+		return attribute(span, pipe, prefixExport, full, scan, fate)
 	}
 	if fate.Seen && fate.DropProcessor == "" && len(fate.Rewriters) > 0 && exportedSpanMatch(exported, fate.Current, siblings).Found {
 		return SpanResult{
@@ -298,6 +304,14 @@ func attribute(span capture.Span, pipe *config.Pipeline, prefixExport []map[stri
 		} else if cond := matchingConditionForSpan(scan, processor, span); cond != "" {
 			out.Condition = cond
 			out.Detail = cond
+		} else if fate.Collapsed {
+			if cond := matchingConditionForCollapsedSpan(scan, processor, span); cond != "" {
+				out.Condition = cond
+				out.Detail = cond
+			} else {
+				out.Cause = CauseUnknown
+				out.Detail = "unknown"
+			}
 		} else {
 			out.Cause = CauseUnknown
 			out.Detail = "unknown"
@@ -329,6 +343,27 @@ func attribute(span capture.Span, pipe *config.Pipeline, prefixExport []map[stri
 		}
 	}
 	return out
+}
+
+// ambiguousSpanSurvivorExported reports whether the final export still contains
+// a span that can stand for this capture span. An ambiguous rewrite is not, by
+// itself, proof that this Collector exported the span.
+func ambiguousSpanSurvivorExported(exported []capture.Span, span capture.Span, fate spanFate, siblings []capture.Span) bool {
+	if exportedSpanMatch(exported, span, siblings).Found {
+		return true
+	}
+	if fate.Seen && fate.Current.SpanID != "" && exportedSpanMatch(exported, fate.Current, siblings).Found {
+		return true
+	}
+	if span.Name == "" {
+		return false
+	}
+	for _, got := range exported {
+		if got.TraceID == span.TraceID && got.Name == span.Name {
+			return true
+		}
+	}
+	return false
 }
 
 func droppingProcessor(span capture.Span, pipe *config.Pipeline, prefixExport []map[string]capture.Span) string {
