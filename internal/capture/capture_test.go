@@ -72,6 +72,23 @@ func TestDistinctTimeOrSpanIDMakesLogsDistinguishable(t *testing.T) {
 	}
 }
 
+func TestSpansFromExportKeepsDuplicateIdentities(t *testing.T) {
+	raw := []byte(`{"resourceSpans":[{"scopeSpans":[{"spans":[{"traceId":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","spanId":"2222222222222222","name":"GET /health"},{"traceId":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","spanId":"2222222222222222","name":"GET /cart"}]}]}]}`)
+	spans, err := SpansFromExport(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(spans) != 2 {
+		t.Fatalf("got %d spans", len(spans))
+	}
+	if spans[0].Name != "GET /health" || spans[1].Name != "GET /cart" {
+		t.Fatalf("spans = %+v", spans)
+	}
+	if spans[0].SpanID != "2222222222222222" || spans[1].SpanID != "2222222222222222" {
+		t.Fatalf("span ids = %q %q", spans[0].SpanID, spans[1].SpanID)
+	}
+}
+
 func TestNormalizeBase64ID(t *testing.T) {
 	got, err := NormalizeID("ERERERERERE=")
 	if err != nil {

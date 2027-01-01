@@ -12,6 +12,7 @@ type conditionHit struct {
 	Condition   string
 	SpanID      string
 	TraceID     string
+	Name        string
 	LogIdentity string
 	Match       bool
 }
@@ -78,6 +79,7 @@ func scanLogs(logs string) logScan {
 				if span, ok := ctx["span"].(map[string]any); ok {
 					hit.SpanID, _ = capture.NormalizeID(stringField(span, "span_id"))
 					hit.TraceID, _ = capture.NormalizeID(stringField(span, "trace_id"))
+					hit.Name = stringField(span, "name")
 				}
 				hit.LogIdentity = capture.IdentityFromDebug(ctx)
 			}
@@ -192,15 +194,30 @@ func matchingRouteCondition(scan logScan, component, traceID, spanID string) str
 }
 
 func matchingCondition(scan logScan, component, traceID, spanID string) string {
+	return matchingConditionForSpan(scan, component, capture.Span{TraceID: traceID, SpanID: spanID})
+}
+
+func matchingConditionForSpan(scan logScan, component string, span capture.Span) string {
+	var named string
+	var fallback string
 	for _, hit := range scan.Conditions {
 		if hit.Component != component || !hit.Match {
 			continue
 		}
-		if hit.SpanID == spanID && (hit.TraceID == "" || hit.TraceID == traceID) {
-			return hit.Condition
+		if hit.SpanID != span.SpanID || (hit.TraceID != "" && hit.TraceID != span.TraceID) {
+			continue
+		}
+		if fallback == "" {
+			fallback = hit.Condition
+		}
+		if span.Name != "" && hit.Name == span.Name && named == "" {
+			named = hit.Condition
 		}
 	}
-	return ""
+	if named != "" {
+		return named
+	}
+	return fallback
 }
 
 func matchingLogRouteCondition(scan logScan, component, identity string) string {

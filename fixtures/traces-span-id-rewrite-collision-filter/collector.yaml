@@ -1,0 +1,29 @@
+receivers:
+  otlp:
+    protocols:
+      http:
+        endpoint: 127.0.0.1:4318
+
+processors:
+  transform/spanid:
+    error_mode: ignore
+    trace_statements:
+      - context: span
+        statements:
+          - set(span_id, SpanID(0x2222222222222222)) where span_id == SpanID(0x1111111111111111)
+  filter/rewritten:
+    error_mode: ignore
+    traces:
+      span:
+        - 'name == "GET /health"'
+
+exporters:
+  debug:
+    verbosity: basic
+
+service:
+  pipelines:
+    traces:
+      receivers: [otlp]
+      processors: [transform/spanid, filter/rewritten]
+      exporters: [debug]

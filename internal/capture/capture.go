@@ -86,6 +86,25 @@ func SpansInExport(doc []byte) ([]Span, error) {
 	return spansIn(doc)
 }
 
+// SpansFromExport reads every span from one or more OTLP JSON traces documents.
+// Duplicate identities are kept. A Collector export can carry two spans that
+// share trace_id and span_id after a rewrite.
+func SpansFromExport(raw []byte) ([]Span, error) {
+	docs, err := splitDocuments(raw)
+	if err != nil {
+		return nil, err
+	}
+	var out []Span
+	for i, doc := range docs {
+		found, err := spansIn(doc)
+		if err != nil {
+			return nil, fmt.Errorf("export document %d: %w", i+1, err)
+		}
+		out = append(out, found...)
+	}
+	return out, nil
+}
+
 // LogsInExport reads every log record from one or more OTLP JSON logs documents.
 // Duplicate records are kept. A log record has no span-id equivalent.
 func LogsInExport(raw []byte) ([]LogRecord, error) {

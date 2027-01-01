@@ -4,6 +4,7 @@ import (
 	"strings"
 
 	"github.com/singhsamjot/dropaudit/internal/capture"
+	"github.com/singhsamjot/dropaudit/internal/collector"
 )
 
 // spanFate is what prefix replay found for one capture span.
@@ -44,21 +45,24 @@ func followSpanFates(spans []capture.Span, prefixes [][]capture.Span, processors
 }
 
 func applySpanPrefix(fates *[]spanFate, next []capture.Span, processor string) {
-	remain := countSpanKeys(next)
+	used := make([]bool, len(next))
+	matched := make([]bool, len(*fates))
+	matchSpanPrefix(fates, next, used, matched, true)
+	matchSpanPrefix(fates, next, used, matched, false)
 	var goneIdx []int
 	for i := range *fates {
 		fate := &(*fates)[i]
-		if !fate.Seen || fate.DropProcessor != "" || fate.Ambiguous {
-			continue
-		}
-		id := key(fate.Current)
-		if remain[id] > 0 {
-			remain[id]--
+		if !fate.Seen || fate.DropProcessor != "" || fate.Ambiguous || matched[i] {
 			continue
 		}
 		goneIdx = append(goneIdx, i)
 	}
-	born := leftoverSpans(next, remain)
+	var born []capture.Span
+	for i, span := range next {
+		if !used[i] {
+			born = append(born, span)
+		}
+	}
 	gone := make([]capture.Span, len(goneIdx))
 	for i, idx := range goneIdx {
 		gone[i] = (*fates)[idx].Current
@@ -82,21 +86,25 @@ func applySpanPrefix(fates *[]spanFate, next []capture.Span, processor string) {
 	}
 }
 
-func leftoverSpans(spans []capture.Span, remain map[string]int) []capture.Span {
-	total := countSpanKeys(spans)
-	skip := map[string]int{}
-	for id, n := range total {
-		skip[id] = n - remain[id]
-	}
-	seen := map[string]int{}
-	var out []capture.Span
-	for _, span := range spans {
-		seen[key(span)]++
-		if seen[key(span)] > skip[key(span)] {
-			out = append(out, span)
+func matchSpanPrefix(fates *[]spanFate, next []capture.Span, used, matched []bool, requireName bool) {
+	for i := range *fates {
+		fate := &(*fates)[i]
+		if !fate.Seen || fate.DropProcessor != "" || fate.Ambiguous || matched[i] {
+			continue
+		}
+		for j, span := range next {
+			if used[j] || key(span) != key(fate.Current) {
+				continue
+			}
+			if requireName && span.Name != fate.Current.Name {
+				continue
+			}
+			used[j] = true
+			matched[i] = true
+			fate.Current = span
+			break
 		}
 	}
-	return out
 }
 
 func spanWithKey(spans []capture.Span, id string, n int) capture.Span {
@@ -183,6 +191,28 @@ func rewrittenSpanDetail(before, after capture.Span) string {
 	return strings.Join(parts, " ")
 }
 
+func indistinguishableSpanDetail() string {
+	return "these span identities cannot be told apart"
+}
+
+func sharedSpanIdentityDetail() string {
+	return "these spans now share an identity"
+}
+
+func withSharedSpanIdentity(detail string, exported []capture.Span, current capture.Span) string {
+	if countSpanKeys(exported)[key(current)] < 2 {
+		return detail
+	}
+	shared := sharedSpanIdentityDetail()
+	if detail == "" {
+		return shared
+	}
+	if strings.Contains(detail, shared) {
+		return detail
+	}
+	return detail + "  " + shared
+}
+
 func countSpanKeys(spans []capture.Span) map[string]int {
 	out := map[string]int{}
 	for _, span := range spans {
@@ -191,15 +221,25 @@ func countSpanKeys(spans []capture.Span) map[string]int {
 	return out
 }
 
-func spansFromExport(exported map[string]capture.Span) []capture.Span {
-	if len(exported) == 0 {
+func pipelineExportedSpans(run *collector.Result, name string) []capture.Span {
+	if run == nil || run.ExportedSpansByPipeline == nil {
 		return nil
 	}
-	out := make([]capture.Span, 0, len(exported))
-	for _, span := range exported {
-		out = append(out, span)
+	return run.ExportedSpansByPipeline[name]
+}
+
+func exportedSpanCount(spans []capture.Span, span capture.Span) int {
+	if span.SpanID == "" {
+		return 0
 	}
-	return out
+	n := 0
+	id := key(span)
+	for _, got := range spans {
+		if key(got) == id {
+			n++
+		}
+	}
+	return n
 }
 
 func spanFateByCapture(fates []spanFate, span capture.Span) spanFate {

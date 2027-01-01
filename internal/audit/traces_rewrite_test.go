@@ -64,6 +64,95 @@ func TestFollowSpanFatesNamesAFilterAfterARewriteWhenTheExportIsEmpty(t *testing
 	}
 }
 
+func TestFollowSpanFatesKeepsACollidingRewrite(t *testing.T) {
+	spans := []capture.Span{
+		{TraceID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", SpanID: "1111111111111111", Name: "GET /health"},
+		{TraceID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", SpanID: "2222222222222222", Name: "GET /cart"},
+	}
+	prefixes := [][]capture.Span{
+		{
+			{TraceID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", SpanID: "1111111111111111", Name: "GET /health"},
+			{TraceID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", SpanID: "2222222222222222", Name: "GET /cart"},
+		},
+		{
+			{TraceID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", SpanID: "2222222222222222", Name: "GET /health"},
+			{TraceID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", SpanID: "2222222222222222", Name: "GET /cart"},
+		},
+	}
+	fates := followSpanFates(spans, prefixes, []string{"transform/spanid"})
+	if len(fates) != 2 {
+		t.Fatalf("fates = %+v", fates)
+	}
+	if fates[0].DropProcessor != "" {
+		t.Fatalf("health drop processor = %q", fates[0].DropProcessor)
+	}
+	if fates[0].Current.SpanID != "2222222222222222" || fates[0].Current.Name != "GET /health" {
+		t.Fatalf("rewritten health = %+v", fates[0].Current)
+	}
+	if len(fates[0].Rewriters) != 1 || fates[0].Rewriters[0] != "transform/spanid" {
+		t.Fatalf("rewriters = %v", fates[0].Rewriters)
+	}
+	if fates[1].Current.Name != "GET /cart" || len(fates[1].Rewriters) != 0 {
+		t.Fatalf("cart fate = %+v", fates[1])
+	}
+}
+
+func TestFollowSpanFatesNamesAFilterAfterACollidingRewrite(t *testing.T) {
+	spans := []capture.Span{
+		{TraceID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", SpanID: "1111111111111111", Name: "GET /health"},
+		{TraceID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", SpanID: "2222222222222222", Name: "GET /cart"},
+	}
+	prefixes := [][]capture.Span{
+		{
+			{TraceID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", SpanID: "1111111111111111", Name: "GET /health"},
+			{TraceID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", SpanID: "2222222222222222", Name: "GET /cart"},
+		},
+		{
+			{TraceID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", SpanID: "2222222222222222", Name: "GET /health"},
+			{TraceID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", SpanID: "2222222222222222", Name: "GET /cart"},
+		},
+		{
+			{TraceID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", SpanID: "2222222222222222", Name: "GET /cart"},
+		},
+	}
+	fates := followSpanFates(spans, prefixes, []string{"transform/spanid", "filter/rewritten"})
+	if fates[0].DropProcessor != "filter/rewritten" {
+		t.Fatalf("health drop processor = %q", fates[0].DropProcessor)
+	}
+	if fates[0].Current.SpanID != "2222222222222222" || fates[0].Current.Name != "GET /health" {
+		t.Fatalf("rewritten health = %+v", fates[0].Current)
+	}
+	if fates[1].DropProcessor != "" || fates[1].Current.Name != "GET /cart" {
+		t.Fatalf("cart fate = %+v", fates[1])
+	}
+}
+
+func TestFollowSpanFatesDoesNotInventASpanWhenNamesCollide(t *testing.T) {
+	spans := []capture.Span{
+		{TraceID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", SpanID: "1111111111111111", Name: "GET /health"},
+		{TraceID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", SpanID: "2222222222222222", Name: "GET /health"},
+	}
+	prefixes := [][]capture.Span{
+		{
+			{TraceID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", SpanID: "1111111111111111", Name: "GET /health"},
+			{TraceID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", SpanID: "2222222222222222", Name: "GET /health"},
+		},
+		{
+			{TraceID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", SpanID: "aaaaaaaaaaaaaaaa", Name: "GET /health"},
+			{TraceID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", SpanID: "aaaaaaaaaaaaaaaa", Name: "GET /health"},
+		},
+	}
+	fates := followSpanFates(spans, prefixes, []string{"transform/spanid"})
+	for _, fate := range fates {
+		if !fate.Ambiguous {
+			t.Fatalf("shared identity was paired uniquely: %+v", fate)
+		}
+		if fate.Current.SpanID == "aaaaaaaaaaaaaaaa" && fate.Capture.SpanID != "aaaaaaaaaaaaaaaa" {
+			t.Fatalf("invented pairing %+v", fate)
+		}
+	}
+}
+
 func TestFollowSpanFatesPairsATraceIDRewriteBySpanID(t *testing.T) {
 	spans := []capture.Span{
 		{TraceID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", SpanID: "1111111111111111", Name: "GET /health"},

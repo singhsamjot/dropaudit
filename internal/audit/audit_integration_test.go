@@ -509,6 +509,109 @@ func TestTracesDestinationRewriteThenFilterNamesTheFilter(t *testing.T) {
 	}
 }
 
+func TestTracesCollidingSpanIDRewriteIsNotADrop(t *testing.T) {
+	report := runFixture(t, "traces-span-id-rewrite-collision", nil)
+	got := bySpan(report)
+	health := got["1111111111111111"]
+	if health.Result != ResultRewritten {
+		t.Fatalf("health span = %+v", health)
+	}
+	if health.Result == ResultDropped {
+		t.Fatal("colliding rewritten health span was reported as dropped")
+	}
+	if health.Processor != "transform/spanid" {
+		t.Fatalf("rewrite processor = %q", health.Processor)
+	}
+	if health.Cause != CauseRewrite {
+		t.Fatalf("rewrite cause = %q", health.Cause)
+	}
+	if health.Detail != "span=2222222222222222  these spans now share an identity" {
+		t.Fatalf("rewritten identity = %q", health.Detail)
+	}
+	if health.SpanID != "1111111111111111" {
+		t.Fatalf("capture span id was replaced: %+v", health)
+	}
+	cart := got["2222222222222222"]
+	if cart.Result != ResultExported {
+		t.Fatalf("sibling span = %+v", cart)
+	}
+}
+
+func TestTracesCollidingRewriteSpanIDStillExplainsTheCaptureSpan(t *testing.T) {
+	report := runFixture(t, "traces-span-id-rewrite-collision", []string{"1111111111111111"})
+	if len(report.Spans) != 1 {
+		t.Fatalf("spans = %+v", report.Spans)
+	}
+	got := report.Spans[0]
+	if got.Result != ResultRewritten || got.Processor != "transform/spanid" {
+		t.Fatalf("capture health span = %+v", got)
+	}
+	cart := runFixture(t, "traces-span-id-rewrite-collision", []string{"2222222222222222"})
+	if len(cart.Spans) != 1 {
+		t.Fatalf("spans = %+v", cart.Spans)
+	}
+	if cart.Spans[0].Result != ResultExported || cart.Spans[0].Name != "GET /cart" {
+		t.Fatalf("capture cart span = %+v", cart.Spans[0])
+	}
+}
+
+func TestTracesDestinationCollidingRewriteIsNotADrop(t *testing.T) {
+	report := runFixture(t, "traces-route-dest-rewrite-collision", nil)
+	got := bySpan(report)
+	health := got["1111111111111111"]
+	if health.Result != ResultRewritten {
+		t.Fatalf("health span = %+v", health)
+	}
+	if health.Result == ResultDropped {
+		t.Fatal("destination colliding rewritten health span was reported as dropped")
+	}
+	if health.Processor != "transform/dest" {
+		t.Fatalf("rewrite processor = %q", health.Processor)
+	}
+	if health.Detail != "span=2222222222222222  these spans now share an identity" {
+		t.Fatalf("rewritten identity = %q", health.Detail)
+	}
+	dest := destByName(health, "traces/all")
+	if dest.Result != ResultRewritten {
+		t.Fatalf("health destination = %+v", health.Destinations)
+	}
+	if dest.Processor != "transform/dest" {
+		t.Fatalf("health rewrite processor = %q", dest.Processor)
+	}
+	if dest.Detail != "span=2222222222222222  these spans now share an identity" {
+		t.Fatalf("health destination rewritten identity = %q", dest.Detail)
+	}
+	cart := got["2222222222222222"]
+	if cart.Result != ResultExported {
+		t.Fatalf("cart span = %+v", cart)
+	}
+	if destByName(cart, "traces/all").Result != ResultExported {
+		t.Fatalf("cart destinations = %+v", cart.Destinations)
+	}
+}
+
+func TestTracesCollidingRewriteThenFilterNamesTheFilter(t *testing.T) {
+	report := runFixture(t, "traces-span-id-rewrite-collision-filter", nil)
+	got := bySpan(report)
+	health := got["1111111111111111"]
+	if health.Result != ResultDropped {
+		t.Fatalf("health span = %+v", health)
+	}
+	if health.Processor != "filter/rewritten" {
+		t.Fatalf("drop processor = %q", health.Processor)
+	}
+	if health.Processor == "transform/spanid" {
+		t.Fatal("colliding rewrite-then-filter drop named the rewriting processor")
+	}
+	if health.Condition != `name == "GET /health"` {
+		t.Fatalf("filter condition = %q", health.Condition)
+	}
+	cart := got["2222222222222222"]
+	if cart.Result != ResultExported {
+		t.Fatalf("sibling span = %+v", cart)
+	}
+}
+
 func TestTracesNameRewriteStaysExported(t *testing.T) {
 	bin := requireCollector(t)
 	dir := t.TempDir()
