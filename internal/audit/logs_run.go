@@ -23,7 +23,9 @@ func runLogs(ctx context.Context, opt Options, pipe *config.Pipeline, payloads [
 	}
 
 	prefixExport := make([]map[string]int, len(pipe.Processors)+1)
+	prefixRecords := make([][]capture.LogRecord, len(pipe.Processors)+1)
 	prefixExport[len(pipe.Processors)] = countLogs(full.ExportedLogs)
+	prefixRecords[len(pipe.Processors)] = full.ExportedLogs
 	needIsolate := false
 	fullCounts := prefixExport[len(pipe.Processors)]
 	for _, record := range records {
@@ -32,6 +34,7 @@ func runLogs(ctx context.Context, opt Options, pipe *config.Pipeline, payloads [
 			break
 		}
 	}
+	var fates []logFate
 	if needIsolate {
 		for n := 0; n < len(pipe.Processors); n++ {
 			run, err := collector.Replay(ctx, opt.Collector, pipe, n, payloads)
@@ -39,18 +42,20 @@ func runLogs(ctx context.Context, opt Options, pipe *config.Pipeline, payloads [
 				return nil, fmt.Errorf("replay with %d processors: %w", n, err)
 			}
 			prefixExport[n] = countLogs(run.ExportedLogs)
+			prefixRecords[n] = run.ExportedLogs
 		}
+		fates = followLogFates(records, prefixRecords, pipe.Processors)
 	}
 
 	report := &Report{Collector: opt.Collector.Version, Logs: []LogResult{}, signal: config.SignalLogs}
 	groups := groupLogs(records)
-	for _, record := range records {
-		report.Logs = append(report.Logs, attributeLog(record, groups[record.Identity], pipe, prefixExport, full, fullScan))
+	for i, record := range records {
+		report.Logs = append(report.Logs, attributeLog(record, groups[record.Identity], pipe, prefixExport, full, fullScan, fateByIndex(fates, i), fates))
 	}
 	return report, nil
 }
 
-func attributeLog(record capture.LogRecord, group logGroup, pipe *config.Pipeline, prefixExport []map[string]int, full *collector.Result, scan logScan) LogResult {
+func attributeLog(record capture.LogRecord, group logGroup, pipe *config.Pipeline, prefixExport []map[string]int, full *collector.Result, scan logScan, fate logFate, fates []logFate) LogResult {
 	out := LogResult{
 		Body:              record.Body,
 		TimeUnixNano:      record.TimeUnixNano,
@@ -74,13 +79,49 @@ func attributeLog(record capture.LogRecord, group logGroup, pipe *config.Pipelin
 		out.Detail = indistinguishableDetail()
 		return out
 	}
+	if fate.Seen && fate.Ambiguous {
+		out.Result = ResultRewritten
+		out.Processor = rewriteProcessors(fate.Rewriters)
+		out.Cause = CauseUnknown
+		out.Detail = withIndistinguishable(true, "these log records cannot be told apart")
+		out.Indistinguishable = true
+		return out
+	}
+	if fate.Seen && fate.DropProcessor == "" && len(fate.Rewriters) > 0 {
+		finalCount := countLogs(full.ExportedLogs)[fate.Current.Identity]
+		needed := countFinalIdentity(fates, fate.Current.Identity)
+		if needed == 0 {
+			needed = 1
+		}
+		if finalCount >= needed {
+			out.Result = ResultRewritten
+			out.Processor = rewriteProcessors(fate.Rewriters)
+			out.Cause = CauseRewrite
+			out.Detail = rewrittenDetail(record, fate.Current)
+			if needed > 1 || group.Count > 1 || finalCount > 1 && fate.Current.Identity != record.Identity && countFinalIdentity(fates, fate.Current.Identity) > 1 {
+				out.Indistinguishable = true
+			}
+			if countFinalIdentity(fates, fate.Current.Identity) > 1 {
+				out.Indistinguishable = true
+			}
+			out.Detail = withIndistinguishable(out.Indistinguishable, out.Detail)
+			return out
+		}
+	}
 	out.Result = ResultDropped
 	out.Cause = CauseUnknown
 	out.Detail = "unknown"
 	if out.Indistinguishable {
 		out.Detail = indistinguishableDetail()
 	}
-	processor := droppingLogProcessor(record.Identity, pipe, prefixExport)
+	processor := fate.DropProcessor
+	if processor == "" {
+		processor = droppingLogProcessor(record.Identity, pipe, prefixExport)
+	}
+	matchID := record.Identity
+	if fate.Seen && fate.Current.Identity != "" {
+		matchID = fate.Current.Identity
+	}
 	if processor == "" {
 		if scan.MemoryPressure || refusedMemory(full) {
 			out.Processor = memoryProcessor(pipe)
@@ -100,7 +141,10 @@ func attributeLog(record capture.LogRecord, group logGroup, pipe *config.Pipelin
 	switch config.ComponentType(processor) {
 	case "filter":
 		out.Cause = CauseFilter
-		if cond := matchingLogCondition(scan, processor, record.Identity); cond != "" {
+		if cond := matchingLogCondition(scan, processor, matchID); cond != "" {
+			out.Condition = cond
+			out.Detail = withIndistinguishable(out.Indistinguishable, cond)
+		} else if cond := matchingLogCondition(scan, processor, record.Identity); cond != "" {
 			out.Condition = cond
 			out.Detail = withIndistinguishable(out.Indistinguishable, cond)
 		} else {
@@ -194,6 +238,7 @@ func runLogsRouting(ctx context.Context, opt Options, pipe *config.Pipeline, pay
 
 	inputPipe := &config.Pipeline{Name: pipe.Routing.Input, Signal: config.SignalLogs, Processors: pipe.Routing.InputProcessors, Raw: pipe.Raw}
 	inputPrefix := make([]map[string]int, len(pipe.Routing.InputProcessors)+1)
+	inputRecords := make([][]capture.LogRecord, len(pipe.Routing.InputProcessors)+1)
 	routed, err := collector.ReplayRouting(ctx, opt.Collector, pipe, collector.RoutingPlan{
 		InputCount: len(pipe.Routing.InputProcessors),
 		DestCount:  pipe.Routing.ZeroDestCounts(),
@@ -210,6 +255,7 @@ func runLogsRouting(ctx context.Context, opt Options, pipe *config.Pipeline, pay
 			break
 		}
 	}
+	var inputFates []logFate
 	if needInput {
 		for n := 0; n <= len(pipe.Routing.InputProcessors); n++ {
 			run, err := collector.Replay(ctx, opt.Collector, inputPipe, n, payloads)
@@ -217,7 +263,9 @@ func runLogsRouting(ctx context.Context, opt Options, pipe *config.Pipeline, pay
 				return nil, fmt.Errorf("replay input with %d processors: %w", n, err)
 			}
 			inputPrefix[n] = countLogs(run.ExportedLogs)
+			inputRecords[n] = run.ExportedLogs
 		}
+		inputFates = followLogFates(records, inputRecords, pipe.Routing.InputProcessors)
 	}
 
 	destPrefix := map[string][]map[string]int{}
@@ -244,8 +292,8 @@ func runLogsRouting(ctx context.Context, opt Options, pipe *config.Pipeline, pay
 	}
 
 	report := &Report{Collector: opt.Collector.Version, Logs: []LogResult{}, signal: config.SignalLogs}
-	for _, record := range records {
-		report.Logs = append(report.Logs, attributeLogRouting(record, groups[record.Identity], pipe, inputPipe, inputPrefix, routed, destPrefix, full, fullScan))
+	for i, record := range records {
+		report.Logs = append(report.Logs, attributeLogRouting(record, groups[record.Identity], pipe, inputPipe, inputPrefix, routed, destPrefix, full, fullScan, fateByIndex(inputFates, i), inputFates))
 	}
 	return report, nil
 }
@@ -253,32 +301,32 @@ func runLogsRouting(ctx context.Context, opt Options, pipe *config.Pipeline, pay
 func destDroppedReceivedLogs(records []capture.LogRecord, destName string, routed, full *collector.Result) bool {
 	received := countLogs(pipelineLogExport(routed, destName))
 	exported := countLogs(pipelineLogExport(full, destName))
-	for _, record := range records {
-		if received[record.Identity] > exported[record.Identity] {
+	for id, n := range received {
+		if exported[id] < n {
 			return true
 		}
 	}
+	_ = records
 	return false
 }
 
-func attributeLogRouting(record capture.LogRecord, group logGroup, pipe, inputPipe *config.Pipeline, inputPrefix []map[string]int, routed *collector.Result, destPrefix map[string][]map[string]int, full *collector.Result, scan logScan) LogResult {
-	if processor := droppingLogProcessor(record.Identity, inputPipe, inputPrefix); processor != "" {
-		return attributeLog(record, group, inputPipe, inputPrefix, full, scan)
+func attributeLogRouting(record capture.LogRecord, group logGroup, pipe, inputPipe *config.Pipeline, inputPrefix []map[string]int, routed *collector.Result, destPrefix map[string][]map[string]int, full *collector.Result, scan logScan, fate logFate, fates []logFate) LogResult {
+	if fate.Seen && (fate.DropProcessor != "" || fate.Ambiguous) {
+		return attributeLog(record, group, inputPipe, inputPrefix, full, scan, fate, fates)
 	}
-	destNames := receivingLogPipelines(record, pipe.Routing, routed)
+	if !fate.Seen {
+		if processor := droppingLogProcessor(record.Identity, inputPipe, inputPrefix); processor != "" {
+			return attributeLog(record, group, inputPipe, inputPrefix, full, scan, fate, fates)
+		}
+	}
+	match := record
+	if fate.Seen && fate.Current.Identity != "" {
+		match = fate.Current
+	}
+	destNames := receivingLogPipelines(match, pipe.Routing, routed)
 	if len(destNames) == 0 {
-		if exportedLogCount(full, record.Identity) >= group.Count {
-			out := LogResult{
-				Body:              record.Body,
-				TimeUnixNano:      record.TimeUnixNano,
-				TraceID:           record.TraceID,
-				SpanID:            record.SpanID,
-				Result:            ResultExported,
-				Indistinguishable: group.Count > 1,
-			}
-			if out.Indistinguishable {
-				out.Detail = indistinguishableDetail()
-			}
+		if exportedLogCount(full, match.Identity) >= group.Count || exportedLogCount(full, record.Identity) >= group.Count {
+			out := rewrittenOrExported(record, match, group, fate, fates)
 			return out
 		}
 		out := LogResult{
@@ -292,7 +340,11 @@ func attributeLogRouting(record capture.LogRecord, group logGroup, pipe, inputPi
 			Detail:            withIndistinguishable(group.Count > 1, "unknown"),
 			Indistinguishable: group.Count > 1,
 		}
-		if cond := matchingLogRouteCondition(scan, pipe.Routing.Connector, record.Identity); cond != "" {
+		if cond := matchingLogRouteCondition(scan, pipe.Routing.Connector, match.Identity); cond != "" {
+			out.Cause = CauseRouting
+			out.Condition = cond
+			out.Detail = withIndistinguishable(out.Indistinguishable, cond)
+		} else if cond := matchingLogRouteCondition(scan, pipe.Routing.Connector, record.Identity); cond != "" {
 			out.Cause = CauseRouting
 			out.Condition = cond
 			out.Detail = withIndistinguishable(out.Indistinguishable, cond)
@@ -318,12 +370,12 @@ func attributeLogRouting(record capture.LogRecord, group logGroup, pipe, inputPi
 	var lastDrop DestResult
 	for _, destName := range destNames {
 		destResult := DestResult{Pipeline: destName, Result: ResultExported}
-		if countLogs(pipelineLogExport(full, destName))[record.Identity] >= group.Count {
+		if countLogs(pipelineLogExport(full, destName))[match.Identity] >= group.Count || countLogs(pipelineLogExport(full, destName))[record.Identity] >= group.Count {
 			exported++
 			out.Destinations = append(out.Destinations, destResult)
 			continue
 		}
-		if countLogs(pipelineLogExport(full, destName))[record.Identity] > 0 {
+		if countLogs(pipelineLogExport(full, destName))[match.Identity] > 0 || countLogs(pipelineLogExport(full, destName))[record.Identity] > 0 {
 			dropped++
 			destResult = DestResult{
 				Pipeline: destName,
@@ -337,7 +389,7 @@ func attributeLogRouting(record capture.LogRecord, group logGroup, pipe, inputPi
 		dropped++
 		dest, _ := pipe.Routing.DestByName(destName)
 		destPipe := &config.Pipeline{Name: dest.Name, Signal: config.SignalLogs, Processors: dest.Processors, Raw: pipe.Raw}
-		attr := attributeLog(record, group, destPipe, destPrefix[dest.Name], full, scan)
+		attr := attributeLog(match, group, destPipe, destPrefix[dest.Name], full, scan, logFate{}, nil)
 		destResult = DestResult{
 			Pipeline:  destName,
 			Result:    ResultDropped,
@@ -352,6 +404,11 @@ func attributeLogRouting(record capture.LogRecord, group logGroup, pipe, inputPi
 	}
 	switch {
 	case exported > 0 && dropped == 0:
+		if len(fate.Rewriters) > 0 {
+			rewritten := rewrittenOrExported(record, match, group, fate, fates)
+			rewritten.Destinations = out.Destinations
+			return rewritten
+		}
 		out.Result = ResultExported
 		if out.Indistinguishable {
 			out.Detail = indistinguishableDetail()
@@ -387,6 +444,32 @@ func receivingLogPipelines(record capture.LogRecord, routing *config.Routing, ro
 		}
 	}
 	return names
+}
+
+func rewrittenOrExported(record, match capture.LogRecord, group logGroup, fate logFate, fates []logFate) LogResult {
+	out := LogResult{
+		Body:              record.Body,
+		TimeUnixNano:      record.TimeUnixNano,
+		TraceID:           record.TraceID,
+		SpanID:            record.SpanID,
+		Indistinguishable: group.Count > 1,
+	}
+	if fate.Seen && len(fate.Rewriters) > 0 && match.Identity != record.Identity {
+		out.Result = ResultRewritten
+		out.Processor = rewriteProcessors(fate.Rewriters)
+		out.Cause = CauseRewrite
+		out.Detail = rewrittenDetail(record, match)
+		if countFinalIdentity(fates, match.Identity) > 1 {
+			out.Indistinguishable = true
+		}
+		out.Detail = withIndistinguishable(out.Indistinguishable, out.Detail)
+		return out
+	}
+	out.Result = ResultExported
+	if out.Indistinguishable {
+		out.Detail = indistinguishableDetail()
+	}
+	return out
 }
 
 func pipelineLogExport(run *collector.Result, name string) []capture.LogRecord {

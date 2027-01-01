@@ -41,6 +41,128 @@ func TestLogsHealthFilterDropsOnlyTheHealthLog(t *testing.T) {
 	}
 }
 
+func TestLogsTransformRewriteIsNotADrop(t *testing.T) {
+	report := runFixture(t, "logs-transform-rewrite", nil)
+	if len(report.Logs) != 3 {
+		t.Fatalf("logs = %+v", report.Logs)
+	}
+	health := logByBody(report, "health check")
+	if health.Result != ResultRewritten {
+		t.Fatalf("health log = %+v", health)
+	}
+	if health.Processor != "transform/dropbody" {
+		t.Fatalf("rewrite processor = %q", health.Processor)
+	}
+	if health.Result == ResultDropped {
+		t.Fatal("rewritten health log was reported as dropped")
+	}
+	if !strings.Contains(health.Detail, "body=rewritten") {
+		t.Fatalf("rewritten fields = %q", health.Detail)
+	}
+	if logByBody(report, "cart ok").Result != ResultExported {
+		t.Fatalf("cart log = %+v", logByBody(report, "cart ok"))
+	}
+	if logByBody(report, "payment failed").Result != ResultExported {
+		t.Fatalf("payment log = %+v", logByBody(report, "payment failed"))
+	}
+}
+
+func TestLogsAttributesRewriteIsReportedFromTheRouteExport(t *testing.T) {
+	report := runFixture(t, "logs-attributes-route", nil)
+	east := logByBody(report, "east-1")
+	if east.Result != ResultExported {
+		t.Fatalf("east log = %+v", east)
+	}
+	if destLogByName(east, "logs/east").Result != ResultExported {
+		t.Fatalf("east destinations = %+v", east.Destinations)
+	}
+	for _, body := range []string{"west-1", "no-region"} {
+		record := logByBody(report, body)
+		if record.Result == ResultDropped {
+			t.Fatalf("%s was reported as dropped: %+v", body, record)
+		}
+		if record.Result != ResultRewritten {
+			t.Fatalf("%s = %+v", body, record)
+		}
+		if record.Processor != "attributes/east" {
+			t.Fatalf("%s rewrite processor = %q", body, record.Processor)
+		}
+		if !strings.Contains(record.Detail, "region=east") {
+			t.Fatalf("%s rewritten fields = %q", body, record.Detail)
+		}
+		if destLogByName(record, "logs/east").Result != ResultExported {
+			t.Fatalf("%s destinations = %+v", body, record.Destinations)
+		}
+		if destLogByName(record, "logs/other").Result != "" {
+			t.Fatalf("%s was named on logs/other: %+v", body, record.Destinations)
+		}
+	}
+}
+
+func TestIdenticalRewrittenLogsCannotBeToldApart(t *testing.T) {
+	bin := requireCollector(t)
+	dir := t.TempDir()
+	cfg := filepath.Join(dir, "collector.yaml")
+	body := `
+receivers:
+  otlp:
+    protocols:
+      http:
+processors:
+  transform/dropbody:
+    error_mode: ignore
+    log_statements:
+      - context: log
+        statements:
+          - set(body, "rewritten") where attributes["http.route"] == "/health"
+exporters:
+  debug:
+service:
+  pipelines:
+    logs:
+      receivers: [otlp]
+      processors: [transform/dropbody]
+      exporters: [debug]
+`
+	if err := os.WriteFile(cfg, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	report, err := Run(context.Background(), Options{
+		ConfigPath:  cfg,
+		CapturePath: filepath.Join("..", "..", "fixtures", "logs-identical-health", "capture.json"),
+		Collector:   bin,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var health []LogResult
+	for _, record := range report.Logs {
+		if record.Body == "health check" {
+			health = append(health, record)
+		}
+	}
+	if len(health) != 2 {
+		t.Fatalf("health logs = %+v", report.Logs)
+	}
+	for _, record := range health {
+		if record.Result != ResultRewritten {
+			t.Fatalf("identical rewritten log = %+v", record)
+		}
+		if !record.Indistinguishable {
+			t.Fatalf("identical rewritten log was reported as distinguishable: %+v", record)
+		}
+		if !strings.Contains(record.Detail, "cannot be told apart") {
+			t.Fatalf("identical rewritten log did not say the records cannot be told apart: %+v", record)
+		}
+		if record.SpanID != "" {
+			t.Fatalf("invented span id %q", record.SpanID)
+		}
+	}
+	if logByBody(report, "cart ok").Result != ResultExported {
+		t.Fatalf("cart log = %+v", logByBody(report, "cart ok"))
+	}
+}
+
 func TestIdenticalHealthLogsCannotBeToldApart(t *testing.T) {
 	report := runFixture(t, "logs-identical-health", nil)
 	var health []LogResult
@@ -652,6 +774,22 @@ func TestPinnedCollectorLogsRouting(t *testing.T) {
 	if !routeNamedForBody(copied.Hits, "health check", `log.body == "payment failed"`, false) {
 		t.Fatalf("Collector did not identify the unmatched payment condition for health check:\n%s", copied.Logs)
 	}
+
+	attrs := replayPinnedLogsRouting(t, bin.Path, filepath.Join("..", "..", "fixtures", "logs-attributes-route", "collector.yaml"), filepath.Join("..", "..", "fixtures", "logs-attributes-route", "capture.json"))
+	if attrs.Status != 200 {
+		t.Fatalf("attributes route status %d", attrs.Status)
+	}
+	if logBodies(attrs.Exports["logs/east"])["east-1"] != 1 || logBodies(attrs.Exports["logs/east"])["west-1"] != 1 || logBodies(attrs.Exports["logs/east"])["no-region"] != 1 {
+		t.Fatalf("attributes east export = %v", logBodies(attrs.Exports["logs/east"]))
+	}
+	if logBodies(attrs.Exports["logs/other"])["west-1"] != 0 || logBodies(attrs.Exports["logs/other"])["no-region"] != 0 {
+		t.Fatalf("attributes other export = %v", logBodies(attrs.Exports["logs/other"]))
+	}
+	for _, record := range attrs.Exports["logs/east"] {
+		if record.Attributes["region"] != "east" {
+			t.Fatalf("exported record missing rewritten region: %+v", record)
+		}
+	}
 }
 
 func TestPinnedCollectorLogsMetadataDependsOnHeader(t *testing.T) {
@@ -685,6 +823,20 @@ func TestPinnedCollectorLogsFilterAndIdentity(t *testing.T) {
 	}
 	if !healthConditionNamed(health.Hits, "health check", `attributes["http.route"] == "/health"`) {
 		t.Fatalf("Collector did not name the health condition:\n%s", health.Logs)
+	}
+
+	rewritten := replayPinnedLogs(t, bin.Path, filepath.Join("..", "..", "fixtures", "logs-transform-rewrite", "collector.yaml"), filepath.Join("..", "..", "fixtures", "logs-transform-rewrite", "capture.json"))
+	if rewritten.Status != 200 {
+		t.Fatalf("transform rewrite status %d", rewritten.Status)
+	}
+	if logBodies(rewritten.Exported)["rewritten"] != 1 || logBodies(rewritten.Exported)["health check"] != 0 {
+		t.Fatalf("transform export bodies = %v", logBodies(rewritten.Exported))
+	}
+	if logBodies(rewritten.Exported)["cart ok"] != 1 || logBodies(rewritten.Exported)["payment failed"] != 1 {
+		t.Fatalf("transform export = %v", logBodies(rewritten.Exported))
+	}
+	if len(rewritten.Exported) != 3 {
+		t.Fatalf("transform exported %d records", len(rewritten.Exported))
 	}
 
 	identical := replayPinnedLogs(t, bin.Path, filepath.Join("..", "..", "fixtures", "logs-identical-health", "collector.yaml"), filepath.Join("..", "..", "fixtures", "logs-identical-health", "capture.json"))

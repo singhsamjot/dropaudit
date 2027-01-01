@@ -16,7 +16,7 @@ export DROPAUDIT_COLLECTOR="$PWD/.cache/otelcol-contrib"
 go run ./cmd/dropaudit demo
 ```
 
-The demo runs eleven traces fixtures and eight logs fixtures:
+The demo runs eleven traces fixtures and ten logs fixtures:
 
 - a health-check span dropped by a filter, and a sibling span that is exported
 - a tail-sampling drop, kept separate from a filter drop
@@ -37,6 +37,8 @@ The demo runs eleven traces fixtures and eight logs fixtures:
 - a log that takes a route and is then dropped by a filter on the destination pipeline, named as that filter
 - two identical routed logs, both exported, which cannot be told apart
 - the logs `action: copy` example, where one log can leave through more than one pipeline
+- a logs transform that rewrites the health body, reported as rewritten rather than dropped
+- an attributes rewrite that then takes a logs route, reported from that export rather than as a drop
 
 `fixtures/otelcol-contrib-version.txt` records `otelcol-contrib --version` for the release these fixtures were checked against.
 
@@ -48,7 +50,7 @@ go run ./cmd/dropaudit --config collector.yaml --capture traces.json --span-id f
 go run ./cmd/dropaudit --config collector.yaml --capture logs.json
 ```
 
-For each span in a traces capture, the result is exported, dropped, or partial when one destination exported the span and another dropped it. If a destination dropped it, the result names the processor. For each log record in a logs capture, the result is exported, dropped, or partial when one destination exported the record and another dropped it. If a destination dropped it, the result names the processor. A log record has no span-id equivalent. When two records produce the same identity, the result says they cannot be told apart.
+For each span in a traces capture, the result is exported, dropped, or partial when one destination exported the span and another dropped it. If a destination dropped it, the result names the processor. For each log record in a logs capture, the result is exported, dropped, rewritten when a processor changed a field used in log identity and this Collector still exported the record, or partial when one destination exported the record and another dropped it. If a destination dropped it, the result names the processor. A rewrite is not a drop. The rewriting processor is named from prefix replay. The rewritten fields are the fields the export actually carried. A log record has no span-id equivalent. When two records produce the same identity, the result says they cannot be told apart. When two records still produce the same identity after a rewrite, the result says they cannot be told apart.
 
 - A filter condition is named only when the Collector's own debug evaluation identifies that condition for that span or log record.
 - A tail-sampling decision names the policy only when the processor reports one. Collector Contrib 0.167.0 records a policy name on sampled spans when `processor.tailsamplingprocessor.recordpolicy` is enabled. It does not report a policy name for a dropped trace, so that policy stays unnamed.
@@ -61,7 +63,7 @@ The audit keeps the traces or logs processors from the config. It replaces recei
 
 For each span, the result names every destination pipeline that exported it. If a destination received the span and then dropped it, the result names that processor when prefix replay can name it, even when another destination exported the same span. One export is not the whole answer. A span dropped on the destination pipeline names that processor when prefix replay can name it. A span that matches no route is reported from what this pinned Collector exported. A route condition is named only when the Collector identifies it.
 
-For each log record, the result names every destination pipeline that exported it. If a destination received the record and then dropped it, the result names that processor when prefix replay can name it, even when another destination exported the same record. One export is not the whole answer. A log record that this pinned Collector omitted from every export is reported from that export. A log-record route condition is named only when the Collector identifies that condition for that record. A resource-context route can be reported from the export. The command does not claim that a resource evaluation identified one log record. A copy `route() where true` evaluation is not reported as identifying one log record. When two records produce the same identity, the result says they cannot be told apart.
+For each log record, the result names every destination pipeline that exported it. If a destination received the record and then dropped it, the result names that processor when prefix replay can name it, even when another destination exported the same record. One export is not the whole answer. A log record that this pinned Collector omitted from every export is reported from that export. A processor that rewrites a field used in log identity is not named as a dropper when this Collector exported the rewritten record. The rewriting processor is named from prefix replay. The rewritten fields are the fields that export carried. A log-record route condition is named only when the Collector identifies that condition for that record. A resource-context route can be reported from the export. The command does not claim that a resource evaluation identified one log record. A copy `route() where true` evaluation is not reported as identifying one log record. When two records produce the same identity, the result says they cannot be told apart. When two records still produce the same identity after a rewrite, the result says they cannot be told apart.
 
 ## The idea is not new
 
@@ -89,6 +91,7 @@ dropaudit still answers one capture, one span or one log record, from a real Col
 - A capture plus a config does not diagnose a live cluster. Sampling, batching, and memory pressure depend on timing the capture may not contain.
 - This version covers traces and logs, one pinned Collector Contrib release, one traces pipeline, one traces routing connector including `action: copy` on that connector, one logs pipeline, and one logs routing connector including `action: copy` on that connector. A route that depends on request metadata is refused unless this replay carries that metadata; a capture does not contain HTTP or gRPC headers. Two identical log records cannot be told apart. A capture whose signal does not match the pipeline is refused. Metrics, a mixed traces-and-logs audit, other connectors, a second routing connector, fan-out from the input pipeline, and exporters that fail after acceptance are not covered; those results stay unknown or are refused.
 - A log record has no span-id equivalent. Distinct `time_unix_nano` or `span_id` values can make records distinguishable when the capture and this Collector carry those fields. The command does not invent an id. Logs routes are not matched by span id.
+- A logs rewrite is not a drop. If a processor changes a field used in log identity and this Collector still exported the record, the result names that processor from prefix replay and reports the rewritten fields the export carried. A real filter drop stays a drop. `log_dedup` is left for later.
 - A log-record route is named only when the Collector identifies it. A resource-context route can be reported from the export. The command does not claim that a resource evaluation identified one log record. A copy `route() where true` evaluation is not reported as identifying one log record.
 - A span or log record exported by one destination can still be dropped by another. One export is not the whole answer.
 - A span or log record that matched no route is reported from this replay. The command does not invent a route condition the Collector did not identify.
