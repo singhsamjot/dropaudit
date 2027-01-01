@@ -86,10 +86,7 @@ func refuseUnsupportedLogsRoutes(cfg map[string]any, pipelines map[string]any) e
 			return fmt.Errorf("routing table[%d] is empty", i)
 		}
 		action, _ := row["action"].(string)
-		if strings.EqualFold(action, "copy") {
-			return fmt.Errorf("logs action: copy is not covered in this version")
-		}
-		if action != "" && !strings.EqualFold(action, "move") {
+		if action != "" && !strings.EqualFold(action, "move") && !strings.EqualFold(action, "copy") {
 			return fmt.Errorf("routing action %s is not covered in this version", action)
 		}
 		if err := refuseRequestMetadataRoute(row); err != nil {
