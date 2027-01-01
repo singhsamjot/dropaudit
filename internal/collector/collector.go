@@ -51,14 +51,16 @@ func Resolve(explicit string) (*Binary, error) {
 
 // Result is one Collector replay.
 type Result struct {
-	Exported               map[string]capture.Span
-	ExportedByPipeline     map[string]map[string]capture.Span
-	ExportedLogs           []capture.LogRecord
-	ExportedLogsByPipeline map[string][]capture.LogRecord
-	Logs                   string
-	HTTPStatus             []int
-	HTTPBody               []string
-	Refused                bool
+	Exported                map[string]capture.Span
+	ExportedSpans           []capture.Span
+	ExportedByPipeline      map[string]map[string]capture.Span
+	ExportedSpansByPipeline map[string][]capture.Span
+	ExportedLogs            []capture.LogRecord
+	ExportedLogsByPipeline  map[string][]capture.LogRecord
+	Logs                    string
+	HTTPStatus              []int
+	HTTPBody                []string
+	Refused                 bool
 }
 
 // RoutingPlan selects how many processors to keep on the input and destination pipelines.
@@ -221,9 +223,11 @@ func runCollector(ctx context.Context, bin *Binary, pipe *config.Pipeline, proce
 	logs, _ := os.ReadFile(logPath)
 	result.Logs = string(logs)
 	result.ExportedByPipeline = map[string]map[string]capture.Span{}
+	result.ExportedSpansByPipeline = map[string][]capture.Span{}
 	result.ExportedLogsByPipeline = map[string][]capture.LogRecord{}
 	for pipeline, exportPath := range exportPaths {
 		exported := map[string]capture.Span{}
+		var exportedSpans []capture.Span
 		if raw, err := os.ReadFile(exportPath); err == nil && len(bytes.TrimSpace(raw)) > 0 {
 			if pipe.IsLogs() {
 				records, err := capture.LogsInExport(raw)
@@ -237,6 +241,8 @@ func runCollector(ctx context.Context, bin *Binary, pipe *config.Pipeline, proce
 				if err != nil {
 					return nil, err
 				}
+				exportedSpans = spans
+				result.ExportedSpans = append(result.ExportedSpans, spans...)
 				for _, span := range spans {
 					key := span.TraceID + "/" + span.SpanID
 					exported[key] = span
@@ -247,6 +253,9 @@ func runCollector(ctx context.Context, bin *Binary, pipe *config.Pipeline, proce
 			result.ExportedLogsByPipeline[pipeline] = nil
 		}
 		result.ExportedByPipeline[pipeline] = exported
+		if !pipe.IsLogs() {
+			result.ExportedSpansByPipeline[pipeline] = exportedSpans
+		}
 	}
 	return result, nil
 }
@@ -305,17 +314,7 @@ func prefixHasTailSampling(pipe *config.Pipeline, n int) bool {
 }
 
 func spansFromExport(raw []byte) ([]capture.Span, error) {
-	dir, err := os.MkdirTemp("", "dropaudit-export-")
-	if err != nil {
-		return nil, err
-	}
-	defer os.RemoveAll(dir)
-	path := filepath.Join(dir, "export.json")
-	if err := os.WriteFile(path, raw, 0o644); err != nil {
-		return nil, err
-	}
-	_, spans, err := capture.Load(path)
-	return spans, err
+	return capture.SpansFromExport(raw)
 }
 
 func freePort() (int, error) {
