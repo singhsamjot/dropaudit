@@ -350,7 +350,11 @@ func runLogsRouting(ctx context.Context, opt Options, pipe *config.Pipeline, pay
 			prefixRecords[n] = pipelineLogExport(run, dest.Name)
 		}
 		destPrefix[dest.Name] = prefix
-		destFates[dest.Name] = followLogFates(prefixRecords[0], prefixRecords, dest.Processors)
+		if processorsRanLogDedup(pipe.Routing.InputProcessors) {
+			destFates[dest.Name] = followDedupedDestLogFates(prefixRecords[0], prefixRecords, dest.Processors)
+		} else {
+			destFates[dest.Name] = followLogFates(prefixRecords[0], prefixRecords, dest.Processors)
+		}
 	}
 
 	report := &Report{Collector: opt.Collector.Version, Logs: []LogResult{}, signal: config.SignalLogs}
@@ -624,6 +628,21 @@ func destFateFor(match capture.LogRecord, destName string, destFates map[string]
 		}
 		found++
 	}
+	// An input-pipeline log_dedup survivor remints the timestamp on each
+	// replay, so the dest fate is paired by the fields that survivor kept.
+	// Identical originals that collapsed to the same survivor share that
+	// dest fate. The command does not invent a log identity.
+	for _, fate := range fates {
+		if !fate.Seen {
+			continue
+		}
+		if logDedupSurvivorMatch(match, fate.Capture) {
+			return fate
+		}
+		if fate.Current.Body != "" && logDedupSurvivorMatch(match, fate.Current) {
+			return fate
+		}
+	}
 	return logFate{}
 }
 
@@ -647,12 +666,12 @@ func destRewrittenResult(destName string, record, current capture.LogRecord, inp
 	out := DestResult{
 		Pipeline:  destName,
 		Result:    ResultRewritten,
-		Processor: rewriteProcessors(destFate.Rewriters),
+		Processor: rewriteProcessors(processors),
 		Cause:     CauseRewrite,
 		Detail:    rewrittenDetail(record, current),
 	}
 	if out.Processor == "" {
-		out.Processor = rewriteProcessors(processors)
+		out.Processor = rewriteProcessors(destFate.Rewriters)
 	}
 	if destFate.Ambiguous {
 		out.Cause = CauseUnknown

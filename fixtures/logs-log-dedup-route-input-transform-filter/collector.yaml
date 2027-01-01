@@ -1,0 +1,42 @@
+receivers:
+  otlp:
+    protocols:
+      http:
+        endpoint: 127.0.0.1:4318
+
+connectors:
+  routing:
+    default_pipelines: [logs/app]
+    table:
+      - condition: log.attributes["http.route"] == "/health"
+        pipelines: [logs/app]
+
+processors:
+  log_dedup:
+    interval: 1s
+  transform/cart:
+    error_mode: ignore
+    log_statements:
+      - context: log
+        statements:
+          - set(body, "rewritten") where attributes["http.route"] == "/cart"
+  filter/rewritten:
+    error_mode: ignore
+    logs:
+      log_record:
+        - 'body == "rewritten"'
+
+exporters:
+  debug:
+    verbosity: basic
+
+service:
+  pipelines:
+    logs/in:
+      receivers: [otlp]
+      processors: [log_dedup]
+      exporters: [routing]
+    logs/app:
+      receivers: [routing]
+      processors: [transform/cart, filter/rewritten]
+      exporters: [debug]

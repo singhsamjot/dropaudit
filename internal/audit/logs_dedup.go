@@ -14,6 +14,39 @@ func isLogDedupProcessor(id string) bool {
 	}
 }
 
+func processorsRanLogDedup(ids []string) bool {
+	for _, id := range ids {
+		if isLogDedupProcessor(id) {
+			return true
+		}
+	}
+	return false
+}
+
+// followDedupedDestLogFates follows an input-pipeline log_dedup survivor onto
+// a destination. Each replay remints the aggregated timestamp, so the dest
+// prefixes are followed by the fields that survivor kept. A destination
+// rewrite of those fields is paired to the leftover this dest prefix
+// exported. The command does not invent a log identity.
+func followDedupedDestLogFates(records []capture.LogRecord, prefixes [][]capture.LogRecord, processors []string) []logFate {
+	if len(prefixes) == 0 {
+		return followLogFates(records, prefixes, processors)
+	}
+	fates := followLogFates(records, prefixes[:1], nil)
+	for i := range fates {
+		if fates[i].Seen {
+			fates[i].Deduped = true
+		}
+	}
+	for p, proc := range processors {
+		if p+1 >= len(prefixes) {
+			break
+		}
+		applyLogPrefix(&fates, prefixes[p+1], proc)
+	}
+	return fates
+}
+
 // applyLogDedupPrefix records what this Collector did in the log_dedup prefix
 // export. log_dedup remints the timestamp on each replay, so survivors are
 // paired by body, resource, scope, severity, kept attributes, and a span or
