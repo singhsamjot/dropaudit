@@ -191,6 +191,24 @@ func TestExportedSpanMatchPairsASharedIdentityByName(t *testing.T) {
 	}
 }
 
+func TestExportedSpanMatchDoesNotTreatASiblingExportAsTheOtherSpan(t *testing.T) {
+	captureSpans := []capture.Span{
+		{TraceID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", SpanID: "1111111111111111", Name: "GET /health"},
+		{TraceID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", SpanID: "1111111111111111", Name: "GET /pay"},
+	}
+	exported := []capture.Span{
+		{TraceID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", SpanID: "1111111111111111", Name: "GET /pay"},
+	}
+	got := exportedSpanMatch(exported, captureSpans[0], captureSpans)
+	if got.Found {
+		t.Fatal("health span was paired to a sibling export named GET /pay")
+	}
+	got = exportedSpanMatch(exported, captureSpans[1], captureSpans)
+	if !got.Found || got.Ambiguous {
+		t.Fatalf("pay match = %+v", got)
+	}
+}
+
 func TestExportedSpanMatchDoesNotInventASpanWhenNamesCollide(t *testing.T) {
 	spans := []capture.Span{
 		{TraceID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", SpanID: "2222222222222222", Name: "GET /health"},
