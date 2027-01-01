@@ -1,0 +1,34 @@
+receivers:
+  otlp:
+    protocols:
+      http:
+        endpoint: 127.0.0.1:4318
+
+connectors:
+  routing:
+    table:
+      - condition: span.attributes["http.route"] == "/checkout"
+        action: copy
+        pipelines: [traces/prod, traces/backup]
+
+processors:
+  span_pruning:
+    min_spans_to_aggregate: 5
+    group_by_attributes: ["db.*"]
+
+exporters:
+  debug:
+    verbosity: basic
+
+service:
+  pipelines:
+    traces/in:
+      receivers: [otlp]
+      exporters: [routing]
+    traces/prod:
+      receivers: [routing]
+      processors: [span_pruning]
+      exporters: [debug]
+    traces/backup:
+      receivers: [routing]
+      exporters: [debug]
