@@ -102,6 +102,8 @@ func runDemo(args []string) error {
 		{"Routed log dropped by a destination filter", "logs-route-dest-filter", ""},
 		{"Two identical routed logs cannot be told apart", "logs-identical-routing", ""},
 		{"Copy route exports one log through more than one pipeline", "logs-route-copy", ""},
+		{"Transform rewrites a log body and does not drop it", "logs-transform-rewrite", ""},
+		{"Attributes rewrite is reported from the route export", "logs-attributes-route", ""},
 	}
 	for _, c := range cases {
 		fmt.Printf("== %s ==\n", c.title)
@@ -213,6 +215,9 @@ func writeLogReport(report *audit.Report) error {
 			if record.Indistinguishable && record.Condition != "" {
 				fmt.Printf("  these log records cannot be told apart")
 			}
+		case audit.ResultRewritten:
+			fmt.Printf("  rewritten")
+			writeDropFields(record.Processor, record.Cause, record.Condition, record.Policy, record.Detail)
 		default:
 			fmt.Printf("  %s", record.Result)
 			if record.Detail != "" {

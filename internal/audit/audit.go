@@ -16,11 +16,13 @@ const (
 	ResultDropped      = "dropped"
 	ResultPartial      = "partial"
 	ResultNotInCapture = "not_in_capture"
+	ResultRewritten    = "rewritten"
 	CauseFilter        = "filter"
 	CauseTailSampling  = "tail_sampling"
 	CauseDecision      = "decision"
 	CausePressure      = "pressure"
 	CauseRouting       = "routing"
+	CauseRewrite       = "rewrite"
 	CauseUnknown       = "unknown"
 )
 
