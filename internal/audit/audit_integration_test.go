@@ -1035,8 +1035,14 @@ func TestSpanPruningKeepsTheParentAndDoesNotRewriteCollapsedLeaves(t *testing.T)
 		if leaf.Result != ResultDropped || leaf.Processor != "span_pruning" {
 			t.Fatalf("collapsed leaf %s = %+v", id, leaf)
 		}
+		if leaf.Detail != collapsedSpanDetail() {
+			t.Fatalf("collapsed leaf %s detail = %q", id, leaf.Detail)
+		}
 		if leaf.Result == ResultRewritten {
 			t.Fatalf("collapsed leaf %s was reported as rewritten", id)
+		}
+		if strings.Contains(leaf.Detail, "span=") {
+			t.Fatalf("collapsed leaf %s invented a span id: %+v", id, leaf)
 		}
 	}
 }
@@ -1049,6 +1055,9 @@ func TestSpanPruningCollapsedLeafSpanIDExplainsTheCaptureSpan(t *testing.T) {
 	got := report.Spans[0]
 	if got.Result != ResultDropped || got.Processor != "span_pruning" {
 		t.Fatalf("collapsed leaf = %+v", got)
+	}
+	if got.Detail != collapsedSpanDetail() {
+		t.Fatalf("collapsed leaf detail = %q", got.Detail)
 	}
 }
 
@@ -1104,7 +1113,10 @@ func TestSpanPruningThenSelectFilterNamesTheFilter(t *testing.T) {
 		if leaf.Result != ResultDropped || leaf.Processor != "filter/select" {
 			t.Fatalf("collapsed leaf %s = %+v", id, leaf)
 		}
-		if leaf.Condition != "" && leaf.Condition != `name == "SELECT"` {
+		if leaf.Cause != CauseFilter {
+			t.Fatalf("collapsed leaf %s cause = %q", id, leaf.Cause)
+		}
+		if leaf.Condition != `name == "SELECT"` {
 			t.Fatalf("collapsed leaf %s condition = %q", id, leaf.Condition)
 		}
 	}
@@ -1123,10 +1135,16 @@ func TestSpanPruningThenCheckoutFilterNamesTheFilter(t *testing.T) {
 	if parent.Detail != "" && strings.Contains(parent.Detail, "span=") {
 		t.Fatalf("dropped parent invented a rewritten span id: %+v", parent)
 	}
+	if parent.Cause != CauseFilter || parent.Condition != `name == "GET /checkout"` {
+		t.Fatalf("parent filter result = %+v", parent)
+	}
 	for _, id := range []string{"0000000000000002", "0000000000000003", "0000000000000004", "0000000000000005", "0000000000000006"} {
 		leaf := got[id]
 		if leaf.Result != ResultDropped || leaf.Processor != "span_pruning" {
 			t.Fatalf("collapsed leaf %s = %+v", id, leaf)
+		}
+		if leaf.Detail != collapsedSpanDetail() {
+			t.Fatalf("collapsed leaf %s detail = %q", id, leaf.Detail)
 		}
 	}
 }
