@@ -334,7 +334,10 @@ func attribute(span capture.Span, pipe *config.Pipeline, prefixExport []map[stri
 		out.Cause = CausePressure
 		out.Detail = "pressure"
 	default:
-		if scan.QueuePressure {
+		if fate.Collapsed && config.ComponentType(processor) == "span_pruning" {
+			out.Cause = CauseUnknown
+			out.Detail = collapsedSpanDetail()
+		} else if scan.QueuePressure {
 			out.Cause = CausePressure
 			out.Detail = "pressure"
 		} else {

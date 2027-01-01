@@ -314,6 +314,10 @@ func indistinguishableSpanDetail() string {
 	return "these span identities cannot be told apart"
 }
 
+func collapsedSpanDetail() string {
+	return "this Collector replaced the original span with a summary span"
+}
+
 func sharedSpanIdentityDetail() string {
 	return "these spans now share an identity"
 }
