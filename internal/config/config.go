@@ -13,6 +13,28 @@ import (
 type DestPipeline struct {
 	Name       string
 	Processors []string
+	Exporters  []string
+}
+
+// DestExportName is the replay and report name for one destination exporter.
+// A destination pipeline with one exporter keeps the pipeline name.
+func DestExportName(pipeline, exporter string, exporterCount int) string {
+	if exporterCount <= 1 || exporter == "" {
+		return pipeline
+	}
+	return pipeline + " " + exporter
+}
+
+// ExportNames returns the names this destination writes in replay and in the report.
+func (d DestPipeline) ExportNames() []string {
+	if len(d.Exporters) <= 1 {
+		return []string{d.Name}
+	}
+	out := make([]string, len(d.Exporters))
+	for i, exporter := range d.Exporters {
+		out[i] = DestExportName(d.Name, exporter, len(d.Exporters))
+	}
+	return out
 }
 
 // Routing is the one traces routing shape this version accepts.

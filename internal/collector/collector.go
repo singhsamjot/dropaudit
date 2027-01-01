@@ -239,11 +239,9 @@ func runCollector(ctx context.Context, bin *Binary, pipe *config.Pipeline, kept 
 					return nil, err
 				}
 				exportedSpans = spans
-				result.ExportedSpans = append(result.ExportedSpans, spans...)
 				for _, span := range spans {
 					key := span.TraceID + "/" + span.SpanID
 					exported[key] = span
-					result.Exported[key] = span
 				}
 			}
 		} else if pipe.IsLogs() {
@@ -254,7 +252,69 @@ func runCollector(ctx context.Context, bin *Binary, pipe *config.Pipeline, kept 
 			result.ExportedSpansByPipeline[pipeline] = exportedSpans
 		}
 	}
+	if !pipe.IsLogs() {
+		mergeRoutingFanout(pipe, result)
+		for _, spans := range pipelineSpanLists(pipe, result) {
+			result.ExportedSpans = append(result.ExportedSpans, spans...)
+			for _, span := range spans {
+				key := span.TraceID + "/" + span.SpanID
+				result.Exported[key] = span
+			}
+		}
+	}
 	return result, nil
+}
+
+func mergeRoutingFanout(pipe *config.Pipeline, result *Result) {
+	if pipe == nil || pipe.Routing == nil || result == nil {
+		return
+	}
+	for _, dest := range pipe.Routing.Destinations {
+		if len(dest.Exporters) <= 1 {
+			continue
+		}
+		merged := map[string]capture.Span{}
+		var mergedSpans []capture.Span
+		for _, exportName := range dest.ExportNames() {
+			for _, span := range result.ExportedSpansByPipeline[exportName] {
+				key := span.TraceID + "/" + span.SpanID
+				merged[key] = span
+				mergedSpans = appendUniqueSpan(mergedSpans, span)
+			}
+		}
+		result.ExportedByPipeline[dest.Name] = merged
+		result.ExportedSpansByPipeline[dest.Name] = mergedSpans
+	}
+}
+
+func pipelineSpanLists(pipe *config.Pipeline, result *Result) [][]capture.Span {
+	if pipe != nil && pipe.Routing != nil {
+		out := make([][]capture.Span, 0, len(pipe.Routing.Destinations))
+		for _, dest := range pipe.Routing.Destinations {
+			out = append(out, result.ExportedSpansByPipeline[dest.Name])
+		}
+		return out
+	}
+	if result == nil {
+		return nil
+	}
+	if pipe != nil {
+		return [][]capture.Span{result.ExportedSpansByPipeline[pipe.Name]}
+	}
+	out := make([][]capture.Span, 0, len(result.ExportedSpansByPipeline))
+	for _, spans := range result.ExportedSpansByPipeline {
+		out = append(out, spans)
+	}
+	return out
+}
+
+func appendUniqueSpan(spans []capture.Span, span capture.Span) []capture.Span {
+	for _, existing := range spans {
+		if existing.TraceID == span.TraceID && existing.SpanID == span.SpanID && existing.Name == span.Name {
+			return spans
+		}
+	}
+	return append(spans, span)
 }
 
 func memorySettle(pipe *config.Pipeline, n int) time.Duration {

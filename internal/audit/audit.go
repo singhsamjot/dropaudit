@@ -574,12 +574,12 @@ func attributeRouting(span capture.Span, pipe, inputPipe *config.Pipeline, input
 		if destFate.Seen && destFate.Current.SpanID != "" {
 			current = destFate.Current
 		}
+		dest, _ := pipe.Routing.DestByName(destName)
 		destSpans := pipelineExportedSpans(full, destName)
 		receivedSpans := pipelineExportedSpans(routed, destName)
 		destResult := DestResult{Pipeline: destName, Result: ResultExported}
 		currentMatch := destExportedSpanMatch(destSpans, receivedSpans, current, siblings)
 		if destFate.Seen && destFate.Ambiguous || currentMatch.Ambiguous {
-			exported++
 			destRewritten = true
 			destRewriters = append(destRewriters, destFate.Rewriters...)
 			destCurrent = current
@@ -593,11 +593,10 @@ func attributeRouting(span capture.Span, pipe, inputPipe *config.Pipeline, input
 			if destResult.Processor == "" {
 				destResult.Processor = rewriteProcessors(destFate.Rewriters)
 			}
-			out.Destinations = append(out.Destinations, destResult)
+			exported, dropped, lastDrop = appendFanoutDestinations(&out, dest, destResult, span, match, current, siblings, routed, full, exported, dropped, lastDrop)
 			continue
 		}
 		if destFate.DropProcessor == "" && currentMatch.Found {
-			exported++
 			if destFate.Seen && len(destFate.Rewriters) > 0 && spanIdentityChanged(match, current) {
 				destRewritten = true
 				destRewriters = append(destRewriters, destFate.Rewriters...)
@@ -605,17 +604,14 @@ func attributeRouting(span capture.Span, pipe, inputPipe *config.Pipeline, input
 				destResult = destRewrittenSpanResult(destName, span, current, destFate)
 				destResult.Detail = withSharedSpanIdentity(destResult.Detail, destSpans, current)
 			}
-			out.Destinations = append(out.Destinations, destResult)
+			exported, dropped, lastDrop = appendFanoutDestinations(&out, dest, destResult, span, match, current, siblings, routed, full, exported, dropped, lastDrop)
 			continue
 		}
 		matchPresent := destExportedSpanMatch(destSpans, receivedSpans, match, siblings).Found || destExportedSpanMatch(destSpans, receivedSpans, span, siblings).Found
 		if destFate.DropProcessor == "" && matchPresent && !(destFate.Seen && len(destFate.Rewriters) > 0 && spanIdentityChanged(match, current)) {
-			exported++
-			out.Destinations = append(out.Destinations, destResult)
+			exported, dropped, lastDrop = appendFanoutDestinations(&out, dest, destResult, span, match, current, siblings, routed, full, exported, dropped, lastDrop)
 			continue
 		}
-		dropped++
-		dest, _ := pipe.Routing.DestByName(destName)
 		destPipe := &config.Pipeline{Name: dest.Name, Processors: dest.Processors, Raw: pipe.Raw}
 		attr := attribute(match, destPipe, destPrefix[dest.Name], destSpanResult(full, destName), scan, destFate)
 		attr.TraceID = span.TraceID
@@ -631,20 +627,16 @@ func attributeRouting(span capture.Span, pipe, inputPipe *config.Pipeline, input
 			Detail:    attr.Detail,
 		}
 		if attr.Result == ResultRewritten {
-			dropped--
-			exported++
 			destRewritten = true
 			destRewriters = append(destRewriters, destFate.Rewriters...)
 			if destFate.Current.SpanID != "" {
 				destCurrent = destFate.Current
 			}
 			destResult.Result = ResultRewritten
-			lastDrop = DestResult{}
-			out.Destinations = append(out.Destinations, destResult)
+			exported, dropped, lastDrop = appendFanoutDestinations(&out, dest, destResult, span, match, current, siblings, routed, full, exported, dropped, lastDrop)
 			continue
 		}
-		lastDrop = destResult
-		out.Destinations = append(out.Destinations, destResult)
+		exported, dropped, lastDrop = appendFanoutDestinations(&out, dest, destResult, span, match, current, siblings, routed, full, exported, dropped, lastDrop)
 	}
 	switch {
 	case exported > 0 && dropped == 0:
@@ -746,6 +738,53 @@ func receivingPipelines(span capture.Span, routing *config.Routing, routed *coll
 		}
 	}
 	return names
+}
+
+func appendFanoutDestinations(out *SpanResult, dest config.DestPipeline, destResult DestResult, span, match, current capture.Span, siblings []capture.Span, routed, full *collector.Result, exported, dropped int, lastDrop DestResult) (int, int, DestResult) {
+	for _, destResult := range expandFanoutDestinations(dest, destResult, span, match, current, siblings, routed, full) {
+		out.Destinations = append(out.Destinations, destResult)
+		switch destResult.Result {
+		case ResultExported, ResultRewritten:
+			exported++
+			if destResult.Result == ResultRewritten {
+				lastDrop = DestResult{}
+			}
+		default:
+			dropped++
+			lastDrop = destResult
+		}
+	}
+	return exported, dropped, lastDrop
+}
+
+func expandFanoutDestinations(dest config.DestPipeline, destResult DestResult, span, match, current capture.Span, siblings []capture.Span, routed, full *collector.Result) []DestResult {
+	if len(dest.Exporters) <= 1 {
+		return []DestResult{destResult}
+	}
+	out := make([]DestResult, 0, len(dest.Exporters))
+	for _, exportName := range dest.ExportNames() {
+		exported := pipelineExportedSpans(full, exportName)
+		received := pipelineExportedSpans(routed, exportName)
+		found := destExportedSpanMatch(exported, received, current, siblings).Found ||
+			destExportedSpanMatch(exported, received, match, siblings).Found ||
+			destExportedSpanMatch(exported, received, span, siblings).Found
+		copied := destResult
+		copied.Pipeline = exportName
+		if found {
+			if destResult.Result == ResultDropped {
+				copied = DestResult{Pipeline: exportName, Result: ResultExported}
+			}
+		} else if destResult.Result != ResultDropped {
+			copied = DestResult{
+				Pipeline: exportName,
+				Result:   ResultDropped,
+				Cause:    CauseUnknown,
+				Detail:   "unknown",
+			}
+		}
+		out = append(out, copied)
+	}
+	return out
 }
 
 func pipelineExport(run *collector.Result, name string) map[string]capture.Span {

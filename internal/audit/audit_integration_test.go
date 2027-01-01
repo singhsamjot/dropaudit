@@ -924,6 +924,54 @@ func TestTracesCollidingRewriteThenDestinationRenameOntoUnusedNameStaysExported(
 	})
 }
 
+func TestTracesDestinationFanoutNamesEveryExporterThatExportedTheSpan(t *testing.T) {
+	report := runFixture(t, "traces-route-dest-fanout", nil)
+	got := bySpan(report)
+	health := got["1111111111111111"]
+	assertDestinations(t, health, ResultExported, map[string]string{
+		"traces/health debug/health-a": ResultExported,
+		"traces/health debug/health-b": ResultExported,
+	})
+	if destByName(health, "traces/health").Result != "" {
+		t.Fatalf("health span was named only on the destination pipeline: %+v", health.Destinations)
+	}
+	if destByName(health, "traces/other").Result != "" {
+		t.Fatalf("health span was named on traces/other: %+v", health.Destinations)
+	}
+	cart := got["2222222222222222"]
+	assertDestinations(t, cart, ResultExported, map[string]string{
+		"traces/other": ResultExported,
+	})
+	if destByName(cart, "traces/health debug/health-a").Result != "" || destByName(cart, "traces/health debug/health-b").Result != "" {
+		t.Fatalf("cart span was named on a health exporter: %+v", cart.Destinations)
+	}
+}
+
+func TestTracesDestinationFanoutFilterStillNamesTheFilter(t *testing.T) {
+	report := runFixture(t, "traces-route-dest-fanout-filter", nil)
+	got := bySpan(report)
+	health := got["1111111111111111"]
+	if health.Result != ResultDropped || health.Processor != "filter/health" {
+		t.Fatalf("health span = %+v", health)
+	}
+	if health.Condition != `attributes["http.route"] == "/health"` {
+		t.Fatalf("health condition = %q", health.Condition)
+	}
+	assertDestinations(t, health, ResultDropped, map[string]string{
+		"traces/health debug/health-a": ResultDropped,
+		"traces/health debug/health-b": ResultDropped,
+	})
+	for _, dest := range health.Destinations {
+		if dest.Processor != "filter/health" {
+			t.Fatalf("health destination = %+v", dest)
+		}
+	}
+	cart := got["2222222222222222"]
+	assertDestinations(t, cart, ResultExported, map[string]string{
+		"traces/other": ResultExported,
+	})
+}
+
 func TestTracesCollidingRewriteThenDestinationRenameThenFilterNamesTheFilter(t *testing.T) {
 	report := runFixture(t, "traces-span-id-rewrite-collision-route-dest-rename-filter", nil)
 	got := bySpan(report)

@@ -140,7 +140,7 @@ func logsRoutingPipelines(pipelines map[string]any, logs []string, connectorID s
 			if len(exporters) > 1 {
 				return "", nil, fmt.Errorf("fan-out from the input pipeline is not covered in this version")
 			}
-			destinations = append(destinations, DestPipeline{Name: name, Processors: stringList(pipe["processors"])})
+			destinations = append(destinations, DestPipeline{Name: name, Processors: stringList(pipe["processors"]), Exporters: exporters})
 			continue
 		}
 		return "", nil, fmt.Errorf("this version audits one logs pipeline, or one logs routing connector; found extra pipeline %s", name)
@@ -313,7 +313,7 @@ func routingPipelines(pipelines map[string]any, traces []string, connectorID str
 			if contains(exporters, connectorID) {
 				return "", nil, fmt.Errorf("a second routing connector is not covered in this version")
 			}
-			destinations = append(destinations, DestPipeline{Name: name, Processors: stringList(pipe["processors"])})
+			destinations = append(destinations, DestPipeline{Name: name, Processors: stringList(pipe["processors"]), Exporters: exporters})
 			continue
 		}
 		return "", nil, fmt.Errorf("this version audits one traces pipeline, or one traces routing connector; found extra pipeline %s", name)
@@ -418,17 +418,25 @@ func (p *Pipeline) ReplayRouting(inputCount int, destCount map[string]int, httpE
 			}
 			kept[id] = cfg
 		}
-		exporterID := fileExporterID(dest.Name)
-		path := exportPath(exportDir, dest.Name)
-		exporters[exporterID] = map[string]any{
-			"path":           path,
-			"flush_interval": "200ms",
+		exportNames := dest.ExportNames()
+		fileIDs := make([]any, 0, len(exportNames))
+		for i, exportName := range exportNames {
+			exporterID := fileExporterID(exportName)
+			path := exportPath(exportDir, exportName)
+			exporters[exporterID] = map[string]any{
+				"path":           path,
+				"flush_interval": "200ms",
+			}
+			exportPaths[exportName] = path
+			fileIDs = append(fileIDs, exporterID)
+			if i == 0 && len(exportNames) == 1 {
+				exportPaths[dest.Name] = path
+			}
 		}
-		exportPaths[dest.Name] = path
 		outPipelines[dest.Name] = map[string]any{
 			"receivers":  []any{p.Routing.Connector},
 			"processors": toAny(ids),
-			"exporters":  []any{exporterID},
+			"exporters":  fileIDs,
 		}
 	}
 	root["processors"] = kept
@@ -465,7 +473,8 @@ func exportPath(dir, pipeline string) string {
 }
 
 func sanitizeID(name string) string {
-	return strings.ReplaceAll(name, "/", "_")
+	name = strings.ReplaceAll(name, "/", "_")
+	return strings.ReplaceAll(name, " ", "_")
 }
 
 // DestByName returns the destination pipeline with that name.
