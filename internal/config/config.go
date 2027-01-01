@@ -177,21 +177,36 @@ func (p *Pipeline) AllProcessors() []string {
 
 // DecisionWait is how long a replay must stay up after the capture is sent.
 func (p *Pipeline) DecisionWait() time.Duration {
+	return p.WaitFor(p.AllProcessors())
+}
+
+// WaitFor is how long a replay of these processors must stay up after the capture is sent.
+func (p *Pipeline) WaitFor(ids []string) time.Duration {
 	wait := 500 * time.Millisecond
 	processors, _ := p.Raw["processors"].(map[string]any)
-	for _, id := range p.AllProcessors() {
-		if componentType(id) != "tail_sampling" {
-			continue
-		}
+	for _, id := range ids {
 		cfg, _ := processors[id].(map[string]any)
-		d := 30 * time.Second
-		if cfg != nil {
-			if parsed, ok := parseDuration(cfg["decision_wait"]); ok {
-				d = parsed
+		switch componentType(id) {
+		case "tail_sampling":
+			d := 30 * time.Second
+			if cfg != nil {
+				if parsed, ok := parseDuration(cfg["decision_wait"]); ok {
+					d = parsed
+				}
 			}
-		}
-		if d+time.Second > wait {
-			wait = d + time.Second
+			if d+time.Second > wait {
+				wait = d + time.Second
+			}
+		case "groupbytrace":
+			d := time.Second
+			if cfg != nil {
+				if parsed, ok := parseDuration(cfg["wait_duration"]); ok {
+					d = parsed
+				}
+			}
+			if d+time.Second > wait {
+				wait = d + time.Second
+			}
 		}
 	}
 	return wait

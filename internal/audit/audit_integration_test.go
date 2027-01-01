@@ -27,6 +27,108 @@ func TestHealthFilterDropsOnlyTheHealthSpan(t *testing.T) {
 	}
 }
 
+func TestDefaultGroupByTraceHoldKeepsBothSpansExported(t *testing.T) {
+	report := runFixture(t, "groupbytrace", nil)
+	got := bySpan(report)
+	health := got["1111111111111111"]
+	if health.Result != ResultExported {
+		t.Fatalf("health span = %+v", health)
+	}
+	cart := got["2222222222222222"]
+	if cart.Result != ResultExported {
+		t.Fatalf("sibling span = %+v", cart)
+	}
+}
+
+func TestGroupByTraceThenHealthFilterNamesTheFilter(t *testing.T) {
+	report := runFixture(t, "groupbytrace-filter", nil)
+	got := bySpan(report)
+	health := got["1111111111111111"]
+	if health.Result != ResultDropped || health.Processor != "filter/health" {
+		t.Fatalf("health span = %+v", health)
+	}
+	if health.Condition != `attributes["http.route"] == "/health"` {
+		t.Fatalf("health condition = %q", health.Condition)
+	}
+	if health.Processor == "groupbytrace" {
+		t.Fatal("health filter drop was reported as groupbytrace")
+	}
+	cart := got["2222222222222222"]
+	if cart.Result != ResultExported {
+		t.Fatalf("sibling span = %+v", cart)
+	}
+}
+
+func TestDestinationGroupByTraceHoldKeepsTheHealthSpanExported(t *testing.T) {
+	report := runFixture(t, "groupbytrace-route", nil)
+	got := bySpan(report)
+	health := got["1111111111111111"]
+	assertDestinations(t, health, ResultExported, map[string]string{
+		"traces/health": ResultExported,
+	})
+	if destByName(health, "traces/other").Result != "" {
+		t.Fatalf("health span was named on traces/other: %+v", health.Destinations)
+	}
+	cart := got["2222222222222222"]
+	assertDestinations(t, cart, ResultExported, map[string]string{
+		"traces/other": ResultExported,
+	})
+}
+
+func TestGroupByTraceWaitDurationKeepsBothSpansExported(t *testing.T) {
+	cases := []struct {
+		name string
+		wait string
+	}{
+		{name: "one-second", wait: "1s"},
+		{name: "one-hundred-ms", wait: "100ms"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			bin := requireCollector(t)
+			dir := t.TempDir()
+			cfg := filepath.Join(dir, "collector.yaml")
+			body := `
+receivers:
+  otlp:
+    protocols:
+      http:
+processors:
+  groupbytrace:
+    wait_duration: ` + tc.wait + `
+exporters:
+  debug:
+service:
+  pipelines:
+    traces:
+      receivers: [otlp]
+      processors: [groupbytrace]
+      exporters: [debug]
+`
+			if err := os.WriteFile(cfg, []byte(body), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			report, err := Run(context.Background(), Options{
+				ConfigPath:  cfg,
+				CapturePath: filepath.Join("..", "..", "fixtures", "health-filter", "capture.json"),
+				Collector:   bin,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := bySpan(report)
+			health := got["1111111111111111"]
+			if health.Result != ResultExported {
+				t.Fatalf("health span = %+v", health)
+			}
+			cart := got["2222222222222222"]
+			if cart.Result != ResultExported {
+				t.Fatalf("sibling span = %+v", cart)
+			}
+		})
+	}
+}
+
 func TestTailSamplingDropIsSeparateFromFilterDrop(t *testing.T) {
 	report := runFixture(t, "tail-and-filter", nil)
 	got := bySpan(report)

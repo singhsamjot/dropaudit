@@ -97,7 +97,7 @@ func Replay(ctx context.Context, bin *Binary, pipe *config.Pipeline, processorCo
 	if err := os.WriteFile(cfgPath, cfg, 0o644); err != nil {
 		return nil, err
 	}
-	return runCollector(ctx, bin, pipe, processorCount, docs, dir, endpoint, cfgPath, map[string]string{pipe.Name: exportPath})
+	return runCollector(ctx, bin, pipe, pipe.Processors[:processorCount], docs, dir, endpoint, cfgPath, map[string]string{pipe.Name: exportPath})
 }
 
 // ReplayRouting starts the Collector with the routing connector and reads each routed export.
@@ -124,15 +124,12 @@ func ReplayRouting(ctx context.Context, bin *Binary, pipe *config.Pipeline, plan
 	if err := os.WriteFile(cfgPath, cfg, 0o644); err != nil {
 		return nil, err
 	}
-	kept := plan.InputCount
-	for _, n := range plan.DestCount {
-		kept += n
-	}
-	return runCollector(ctx, bin, pipe, kept, docs, dir, endpoint, cfgPath, exportPaths)
+	return runCollector(ctx, bin, pipe, routingKeptProcessors(pipe, plan), docs, dir, endpoint, cfgPath, exportPaths)
 }
 
-func runCollector(ctx context.Context, bin *Binary, pipe *config.Pipeline, processorCount int, docs [][]byte, dir, endpoint, cfgPath string, exportPaths map[string]string) (*Result, error) {
+func runCollector(ctx context.Context, bin *Binary, pipe *config.Pipeline, kept []string, docs [][]byte, dir, endpoint, cfgPath string, exportPaths map[string]string) (*Result, error) {
 	_ = dir
+	processorCount := len(kept)
 
 	logPath := filepath.Join(dir, "collector.log")
 	logFile, err := os.Create(logPath)
@@ -195,8 +192,8 @@ func runCollector(ctx context.Context, bin *Binary, pipe *config.Pipeline, proce
 		}
 	}
 
-	wait := pipe.DecisionWait()
-	if processorCount == 0 || !prefixHasTailSampling(pipe, processorCount) {
+	wait := pipe.WaitFor(kept)
+	if len(kept) == 0 || !processorsNeedHold(kept) {
 		wait = 400 * time.Millisecond
 	}
 	timer := time.NewTimer(wait)
@@ -297,20 +294,44 @@ func parseCheckInterval(v any) (time.Duration, bool) {
 	}
 }
 
-func prefixHasTailSampling(pipe *config.Pipeline, n int) bool {
-	ids := pipe.AllProcessors()
-	if n > len(ids) {
-		n = len(ids)
-	}
-	if n < 0 {
-		n = 0
-	}
-	for _, id := range ids[:n] {
-		if config.ComponentType(id) == "tail_sampling" {
+func processorsNeedHold(ids []string) bool {
+	for _, id := range ids {
+		switch config.ComponentType(id) {
+		case "tail_sampling", "groupbytrace":
 			return true
 		}
 	}
 	return false
+}
+
+func routingKeptProcessors(pipe *config.Pipeline, plan RoutingPlan) []string {
+	if pipe.Routing == nil {
+		return nil
+	}
+	inputCount := plan.InputCount
+	if inputCount < 0 {
+		inputCount = 0
+	}
+	if inputCount > len(pipe.Routing.InputProcessors) {
+		inputCount = len(pipe.Routing.InputProcessors)
+	}
+	kept := append([]string(nil), pipe.Routing.InputProcessors[:inputCount]...)
+	for _, dest := range pipe.Routing.Destinations {
+		n := len(dest.Processors)
+		if plan.DestCount != nil {
+			if specified, ok := plan.DestCount[dest.Name]; ok {
+				n = specified
+			}
+		}
+		if n < 0 {
+			n = 0
+		}
+		if n > len(dest.Processors) {
+			n = len(dest.Processors)
+		}
+		kept = append(kept, dest.Processors[:n]...)
+	}
+	return kept
 }
 
 func spansFromExport(raw []byte) ([]capture.Span, error) {

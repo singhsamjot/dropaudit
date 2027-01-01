@@ -85,6 +85,9 @@ func runDemo(args []string) error {
 	}{
 		{"Health-check filter", "health-filter", ""},
 		{"Tail sampling beside a filter", "tail-and-filter", ""},
+		{"Default groupbytrace hold exports both spans", "groupbytrace", ""},
+		{"groupbytrace then a health filter names the filter", "groupbytrace-filter", ""},
+		{"Destination groupbytrace hold exports the health span", "groupbytrace-route", ""},
 		{"Span that was never in the capture", "absent-span", "ffffffffffffffff"},
 		{"Span that matches a route and is exported", "route-export", ""},
 		{"Span that matches no route", "route-unmatched", ""},
