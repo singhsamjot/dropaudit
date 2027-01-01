@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestReplayKeepsProcessorsAndReplacesEnds(t *testing.T) {
@@ -64,6 +65,97 @@ service:
 	}
 	if !strings.Contains(text, "127.0.0.1:4318") {
 		t.Fatalf("replay missing local receiver:\n%s", text)
+	}
+}
+
+func TestGroupByTraceWaitUsesCollectorDefault(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "collector.yaml")
+	body := `
+receivers:
+  otlp:
+    protocols:
+      http:
+processors:
+  groupbytrace:
+  filter/health:
+    error_mode: ignore
+    traces:
+      span:
+        - 'attributes["http.route"] == "/health"'
+exporters:
+  debug:
+service:
+  pipelines:
+    traces:
+      receivers: [otlp]
+      processors: [groupbytrace, filter/health]
+      exporters: [debug]
+`
+	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	pipe, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := pipe.WaitFor(nil); got != 500*time.Millisecond {
+		t.Fatalf("empty prefix wait = %s", got)
+	}
+	if got := pipe.WaitFor([]string{"filter/health"}); got != 500*time.Millisecond {
+		t.Fatalf("filter prefix wait = %s", got)
+	}
+	if got := pipe.WaitFor([]string{"groupbytrace"}); got != 2*time.Second {
+		t.Fatalf("default groupbytrace wait = %s", got)
+	}
+	if got := pipe.DecisionWait(); got != 2*time.Second {
+		t.Fatalf("full pipeline wait = %s", got)
+	}
+
+	path = filepath.Join(dir, "short.yaml")
+	short := `
+processors:
+  groupbytrace:
+    wait_duration: 100ms
+service:
+  pipelines:
+    traces:
+      receivers: [otlp]
+      processors: [groupbytrace]
+      exporters: [debug]
+`
+	if err := os.WriteFile(path, []byte(short), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	pipe, err = Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := pipe.WaitFor([]string{"groupbytrace"}); got != 1100*time.Millisecond {
+		t.Fatalf("short groupbytrace wait = %s", got)
+	}
+
+	path = filepath.Join(dir, "explicit.yaml")
+	explicit := `
+processors:
+  groupbytrace:
+    wait_duration: 1s
+service:
+  pipelines:
+    traces:
+      receivers: [otlp]
+      processors: [groupbytrace]
+      exporters: [debug]
+`
+	if err := os.WriteFile(path, []byte(explicit), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	pipe, err = Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := pipe.WaitFor([]string{"groupbytrace"}); got != 2*time.Second {
+		t.Fatalf("explicit 1s groupbytrace wait = %s", got)
 	}
 }
 
