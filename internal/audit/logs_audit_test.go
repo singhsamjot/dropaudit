@@ -67,6 +67,184 @@ func TestLogsTransformRewriteIsNotADrop(t *testing.T) {
 	}
 }
 
+func TestLogsDestinationRewriteIsNotADrop(t *testing.T) {
+	report := runFixture(t, "logs-route-dest-rewrite", nil)
+	east := logByBody(report, "east-1")
+	if east.Result != ResultRewritten {
+		t.Fatalf("east log = %+v", east)
+	}
+	if east.Result == ResultDropped {
+		t.Fatal("rewritten east log was reported as dropped")
+	}
+	if east.Processor != "transform/dest" {
+		t.Fatalf("rewrite processor = %q", east.Processor)
+	}
+	if !strings.Contains(east.Detail, "body=rewritten") {
+		t.Fatalf("rewritten fields = %q", east.Detail)
+	}
+	dest := destLogByName(east, "logs/east")
+	if dest.Result != ResultRewritten {
+		t.Fatalf("east destination = %+v", east.Destinations)
+	}
+	if dest.Processor != "transform/dest" {
+		t.Fatalf("east rewrite processor = %q", dest.Processor)
+	}
+	if destLogByName(east, "logs/other").Result != "" {
+		t.Fatalf("east log was named on logs/other: %+v", east.Destinations)
+	}
+	for _, body := range []string{"west-1", "no-region"} {
+		record := logByBody(report, body)
+		if record.Result != ResultExported {
+			t.Fatalf("%s = %+v", body, record)
+		}
+		if destLogByName(record, "logs/other").Result != ResultExported {
+			t.Fatalf("%s destinations = %+v", body, record.Destinations)
+		}
+	}
+}
+
+func TestLogsCopyDestinationRewriteIsNotADrop(t *testing.T) {
+	report := runFixture(t, "logs-route-copy-dest-rewrite", nil)
+	health := logByBody(report, "health check")
+	if health.Result == ResultPartial || health.Result == ResultDropped {
+		t.Fatalf("copied rewritten health log = %+v", health)
+	}
+	if health.Result != ResultRewritten {
+		t.Fatalf("copied health log = %+v", health)
+	}
+	if health.Processor != "transform/archive" {
+		t.Fatalf("archive rewrite processor = %q", health.Processor)
+	}
+	if !strings.Contains(health.Detail, "body=archived") {
+		t.Fatalf("rewritten fields = %q", health.Detail)
+	}
+	archive := destLogByName(health, "logs/archive")
+	if archive.Result != ResultRewritten || archive.Processor != "transform/archive" {
+		t.Fatalf("archive destination = %+v", archive)
+	}
+	if destLogByName(health, "logs/other").Result != ResultExported {
+		t.Fatalf("other destination = %+v", health.Destinations)
+	}
+	assertCopyDestinations(t, logByBody(report, "cart ok"), ResultExported, map[string]string{
+		"logs/archive": ResultExported,
+		"logs/other":   ResultExported,
+	})
+	assertCopyDestinations(t, logByBody(report, "payment failed"), ResultExported, map[string]string{
+		"logs/archive": ResultExported,
+		"logs/errors":  ResultExported,
+	})
+}
+
+func TestLogsDestinationRewriteThenFilterNamesTheFilter(t *testing.T) {
+	report := runFixture(t, "logs-route-dest-rewrite-filter", nil)
+	east := logByBody(report, "east-1")
+	if east.Result != ResultDropped {
+		t.Fatalf("east log = %+v", east)
+	}
+	if east.Processor != "filter/rewritten" {
+		t.Fatalf("drop processor = %q", east.Processor)
+	}
+	if east.Processor == "transform/dest" {
+		t.Fatal("rewrite-then-filter drop named the rewriting processor")
+	}
+	if east.Condition != `body == "rewritten"` {
+		t.Fatalf("filter condition = %q", east.Condition)
+	}
+	dest := destLogByName(east, "logs/east")
+	if dest.Result != ResultDropped || dest.Processor != "filter/rewritten" {
+		t.Fatalf("east destination = %+v", dest)
+	}
+	if dest.Condition != `body == "rewritten"` {
+		t.Fatalf("east filter condition = %q", dest.Condition)
+	}
+	for _, body := range []string{"west-1", "no-region"} {
+		record := logByBody(report, body)
+		if record.Result != ResultExported {
+			t.Fatalf("%s = %+v", body, record)
+		}
+		if destLogByName(record, "logs/other").Result != ResultExported {
+			t.Fatalf("%s destinations = %+v", body, record.Destinations)
+		}
+	}
+}
+
+func TestIdenticalDestinationRewrittenLogsCannotBeToldApart(t *testing.T) {
+	bin := requireCollector(t)
+	dir := t.TempDir()
+	cfg := filepath.Join(dir, "collector.yaml")
+	body := `
+receivers:
+  otlp:
+    protocols:
+      http:
+connectors:
+  routing:
+    default_pipelines: [logs/other]
+    table:
+      - condition: log.attributes["region"] == "east"
+        pipelines: [logs/east]
+processors:
+  transform/dest:
+    error_mode: ignore
+    log_statements:
+      - context: log
+        statements:
+          - set(body, "rewritten") where body == "east-1"
+exporters:
+  debug:
+service:
+  pipelines:
+    logs/in:
+      receivers: [otlp]
+      exporters: [routing]
+    logs/east:
+      receivers: [routing]
+      processors: [transform/dest]
+      exporters: [debug]
+    logs/other:
+      receivers: [routing]
+      exporters: [debug]
+`
+	if err := os.WriteFile(cfg, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	report, err := Run(context.Background(), Options{
+		ConfigPath:  cfg,
+		CapturePath: filepath.Join("..", "..", "fixtures", "logs-identical-routing", "capture.json"),
+		Collector:   bin,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var east []LogResult
+	for _, record := range report.Logs {
+		if record.Body == "east-1" {
+			east = append(east, record)
+		}
+	}
+	if len(east) != 2 {
+		t.Fatalf("east logs = %+v", report.Logs)
+	}
+	for _, record := range east {
+		if record.Result != ResultRewritten {
+			t.Fatalf("identical destination rewritten log = %+v", record)
+		}
+		if !record.Indistinguishable {
+			t.Fatalf("identical destination rewritten log was reported as distinguishable: %+v", record)
+		}
+		if !strings.Contains(record.Detail, "cannot be told apart") {
+			t.Fatalf("identical destination rewritten log did not say the records cannot be told apart: %+v", record)
+		}
+		if record.SpanID != "" {
+			t.Fatalf("invented span id %q", record.SpanID)
+		}
+	}
+	west := logByBody(report, "west-1")
+	if west.Result != ResultExported || destLogByName(west, "logs/other").Result != ResultExported {
+		t.Fatalf("west-1 = %+v", west)
+	}
+}
+
 func TestLogsAttributesRewriteIsReportedFromTheRouteExport(t *testing.T) {
 	report := runFixture(t, "logs-attributes-route", nil)
 	east := logByBody(report, "east-1")
@@ -773,6 +951,36 @@ func TestPinnedCollectorLogsRouting(t *testing.T) {
 	}
 	if !routeNamedForBody(copied.Hits, "health check", `log.body == "payment failed"`, false) {
 		t.Fatalf("Collector did not identify the unmatched payment condition for health check:\n%s", copied.Logs)
+	}
+
+	destRewrite := replayPinnedLogsRouting(t, bin.Path, filepath.Join("..", "..", "fixtures", "logs-route-dest-rewrite", "collector.yaml"), filepath.Join("..", "..", "fixtures", "logs-route-dest-rewrite", "capture.json"))
+	if destRewrite.Status != 200 {
+		t.Fatalf("destination rewrite status %d", destRewrite.Status)
+	}
+	if logBodies(destRewrite.Exports["logs/east"])["rewritten"] != 1 || logBodies(destRewrite.Exports["logs/east"])["east-1"] != 0 {
+		t.Fatalf("destination rewrite east export = %v", logBodies(destRewrite.Exports["logs/east"]))
+	}
+	if logBodies(destRewrite.Exports["logs/other"])["west-1"] != 1 || logBodies(destRewrite.Exports["logs/other"])["no-region"] != 1 {
+		t.Fatalf("destination rewrite other export = %v", logBodies(destRewrite.Exports["logs/other"]))
+	}
+
+	copyRewrite := replayPinnedLogsRouting(t, bin.Path, filepath.Join("..", "..", "fixtures", "logs-route-copy-dest-rewrite", "collector.yaml"), filepath.Join("..", "..", "fixtures", "logs-route-copy-dest-rewrite", "capture.json"))
+	if logBodies(copyRewrite.Exports["logs/archive"])["archived"] != 1 || logBodies(copyRewrite.Exports["logs/archive"])["health check"] != 0 {
+		t.Fatalf("copy archive rewrite export = %v", logBodies(copyRewrite.Exports["logs/archive"]))
+	}
+	if logBodies(copyRewrite.Exports["logs/other"])["health check"] != 1 {
+		t.Fatalf("copy other export = %v", logBodies(copyRewrite.Exports["logs/other"]))
+	}
+
+	rewriteFilter := replayPinnedLogsRouting(t, bin.Path, filepath.Join("..", "..", "fixtures", "logs-route-dest-rewrite-filter", "collector.yaml"), filepath.Join("..", "..", "fixtures", "logs-route-dest-rewrite-filter", "capture.json"))
+	if logBodies(rewriteFilter.Exports["logs/east"])["east-1"] != 0 || logBodies(rewriteFilter.Exports["logs/east"])["rewritten"] != 0 {
+		t.Fatalf("rewrite-then-filter east export = %v", logBodies(rewriteFilter.Exports["logs/east"]))
+	}
+	if logBodies(rewriteFilter.Exports["logs/other"])["west-1"] != 1 || logBodies(rewriteFilter.Exports["logs/other"])["no-region"] != 1 {
+		t.Fatalf("rewrite-then-filter other export = %v", logBodies(rewriteFilter.Exports["logs/other"]))
+	}
+	if !healthConditionNamed(rewriteFilter.FilterHits, "rewritten", `body == "rewritten"`) {
+		t.Fatalf("Collector did not name the rewritten destination filter:\n%s", rewriteFilter.Logs)
 	}
 
 	attrs := replayPinnedLogsRouting(t, bin.Path, filepath.Join("..", "..", "fixtures", "logs-attributes-route", "collector.yaml"), filepath.Join("..", "..", "fixtures", "logs-attributes-route", "capture.json"))

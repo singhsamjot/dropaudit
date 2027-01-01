@@ -104,6 +104,9 @@ func runDemo(args []string) error {
 		{"Copy route exports one log through more than one pipeline", "logs-route-copy", ""},
 		{"Transform rewrites a log body and does not drop it", "logs-transform-rewrite", ""},
 		{"Attributes rewrite is reported from the route export", "logs-attributes-route", ""},
+		{"Destination transform rewrites a routed log and does not drop it", "logs-route-dest-rewrite", ""},
+		{"Copy destination rewrite is reported from that export", "logs-route-copy-dest-rewrite", ""},
+		{"Destination rewrite then a filter names the filter", "logs-route-dest-rewrite-filter", ""},
 	}
 	for _, c := range cases {
 		fmt.Printf("== %s ==\n", c.title)
@@ -229,9 +232,9 @@ func writeLogReport(report *audit.Report) error {
 		fmt.Println()
 		for _, dest := range record.Destinations {
 			fmt.Printf("  %s  %s", dest.Pipeline, dest.Result)
-			if dest.Result == audit.ResultDropped {
+			if dest.Result == audit.ResultDropped || dest.Result == audit.ResultRewritten {
 				writeDropFields(dest.Processor, dest.Cause, dest.Condition, dest.Policy, dest.Detail)
-				if record.Indistinguishable && dest.Condition != "" {
+				if dest.Result == audit.ResultDropped && record.Indistinguishable && dest.Condition != "" {
 					fmt.Printf("  these log records cannot be told apart")
 				}
 			} else if dest.Detail != "" {
