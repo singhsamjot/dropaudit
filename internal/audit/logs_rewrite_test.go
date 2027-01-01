@@ -191,6 +191,82 @@ func TestFollowLogFatesNamesAFilterAfterARewriteThatFollowedLogDedup(t *testing.
 	}
 }
 
+func TestFollowDedupedDestLogFatesRewritesASurvivorOnTheDestination(t *testing.T) {
+	records := []capture.LogRecord{
+		{Body: "health check", TimeUnixNano: "10", Identity: "health-dedup-0", Attributes: map[string]string{"http.route": "/health", "log_count": "2"}},
+		{Body: "cart ok", TimeUnixNano: "10", Identity: "cart-dedup-0", Attributes: map[string]string{"http.route": "/cart", "log_count": "1"}},
+	}
+	prefixes := [][]capture.LogRecord{
+		records,
+		{
+			{Body: "health check", TimeUnixNano: "20", Identity: "health-dedup-1", Attributes: map[string]string{"http.route": "/rewritten", "log_count": "2"}},
+			{Body: "cart ok", TimeUnixNano: "20", Identity: "cart-dedup-1", Attributes: map[string]string{"http.route": "/rewritten", "log_count": "1"}},
+		},
+	}
+	fates := followDedupedDestLogFates(records, prefixes, []string{"attributes/route"})
+	for i, fate := range fates {
+		if !fate.Deduped {
+			t.Fatalf("fate %d was not treated as a log_dedup survivor", i)
+		}
+		if fate.DropProcessor != "" {
+			t.Fatalf("fate %d dropped as %q", i, fate.DropProcessor)
+		}
+		if fate.Current.Attributes["http.route"] != "/rewritten" {
+			t.Fatalf("fate %d = %+v", i, fate)
+		}
+		if len(fate.Rewriters) != 1 || fate.Rewriters[0] != "attributes/route" {
+			t.Fatalf("fate %d rewriters = %v", i, fate.Rewriters)
+		}
+	}
+}
+
+func TestFollowDedupedDestLogFatesNamesAFilterWhenTheSurvivorIsGone(t *testing.T) {
+	records := []capture.LogRecord{
+		{Body: "health check", TimeUnixNano: "10", Identity: "health-dedup-0", Attributes: map[string]string{"http.route": "/health", "log_count": "2"}},
+		{Body: "cart ok", TimeUnixNano: "10", Identity: "cart-dedup-0", Attributes: map[string]string{"http.route": "/cart", "log_count": "1"}},
+	}
+	prefixes := [][]capture.LogRecord{
+		records,
+		{
+			{Body: "cart ok", TimeUnixNano: "20", Identity: "cart-dedup-1", Attributes: map[string]string{"http.route": "/cart", "log_count": "1"}},
+		},
+	}
+	fates := followDedupedDestLogFates(records, prefixes, []string{"filter/health"})
+	if fates[0].DropProcessor != "filter/health" {
+		t.Fatalf("health drop processor = %q", fates[0].DropProcessor)
+	}
+	if fates[1].DropProcessor != "" || !fates[1].Deduped {
+		t.Fatalf("cart fate = %+v", fates[1])
+	}
+}
+
+func TestFollowDedupedDestLogFatesNamesAFilterAfterADestinationRewrite(t *testing.T) {
+	records := []capture.LogRecord{
+		{Body: "health check", TimeUnixNano: "10", Identity: "health-dedup-0", Attributes: map[string]string{"http.route": "/health", "log_count": "2"}},
+		{Body: "cart ok", TimeUnixNano: "10", Identity: "cart-dedup-0", Attributes: map[string]string{"http.route": "/cart", "log_count": "1"}},
+	}
+	prefixes := [][]capture.LogRecord{
+		records,
+		{
+			{Body: "health check", TimeUnixNano: "20", Identity: "health-dedup-1", Attributes: map[string]string{"http.route": "/health", "log_count": "2"}},
+			{Body: "rewritten", TimeUnixNano: "20", Identity: "cart-rewritten", Attributes: map[string]string{"http.route": "/cart", "log_count": "1"}},
+		},
+		{
+			{Body: "health check", TimeUnixNano: "30", Identity: "health-dedup-2", Attributes: map[string]string{"http.route": "/health", "log_count": "2"}},
+		},
+	}
+	fates := followDedupedDestLogFates(records, prefixes, []string{"transform/cart", "filter/rewritten"})
+	if fates[1].DropProcessor != "filter/rewritten" {
+		t.Fatalf("cart drop processor = %q", fates[1].DropProcessor)
+	}
+	if fates[1].Current.Body != "rewritten" {
+		t.Fatalf("cart rewritten identity body = %q", fates[1].Current.Body)
+	}
+	if fates[0].DropProcessor != "" {
+		t.Fatalf("health fate = %+v", fates[0])
+	}
+}
+
 func TestFollowLogFatesNamesAFilterAfterLogDedupWhenTheSurvivorIsGone(t *testing.T) {
 	records := []capture.LogRecord{
 		{Body: "health check", TimeUnixNano: "1", Identity: "health", Attributes: map[string]string{"http.route": "/health"}},

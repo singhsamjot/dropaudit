@@ -157,6 +157,10 @@ func runDemo(args []string) error {
 		{"log_dedup then an attributes rewrite is reported from the export", "logs-log-dedup-attributes", ""},
 		{"Destination log_dedup then a cart rewrite is reported from that export", "logs-log-dedup-route-transform", ""},
 		{"log_dedup then a cart rewrite then a filter names the filter", "logs-log-dedup-transform-filter", ""},
+		{"Input log_dedup then a destination attributes rewrite is reported from that export", "logs-log-dedup-route-input-attributes", ""},
+		{"Input log_dedup then a destination cart rewrite is reported from that export", "logs-log-dedup-route-input-transform", ""},
+		{"Input log_dedup then a destination health filter names the filter", "logs-log-dedup-route-input-filter", ""},
+		{"Input log_dedup then a destination cart rewrite then a filter names the filter", "logs-log-dedup-route-input-transform-filter", ""},
 	}
 	for _, c := range cases {
 		fmt.Printf("== %s ==\n", c.title)

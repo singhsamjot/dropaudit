@@ -1,0 +1,36 @@
+receivers:
+  otlp:
+    protocols:
+      http:
+        endpoint: 127.0.0.1:4318
+
+connectors:
+  routing:
+    default_pipelines: [logs/app]
+    table:
+      - condition: log.attributes["http.route"] == "/health"
+        pipelines: [logs/app]
+
+processors:
+  log_dedup:
+    interval: 1s
+  attributes/route:
+    actions:
+      - key: http.route
+        value: /rewritten
+        action: upsert
+
+exporters:
+  debug:
+    verbosity: basic
+
+service:
+  pipelines:
+    logs/in:
+      receivers: [otlp]
+      processors: [log_dedup]
+      exporters: [routing]
+    logs/app:
+      receivers: [routing]
+      processors: [attributes/route]
+      exporters: [debug]
