@@ -1,0 +1,36 @@
+receivers:
+  otlp:
+    protocols:
+      http:
+        endpoint: 127.0.0.1:4318
+
+connectors:
+  routing:
+    default_pipelines: [logs/other]
+    table:
+      - condition: log.attributes["region"] == "east"
+        pipelines: [logs/east]
+
+processors:
+  filter/health:
+    error_mode: ignore
+    logs:
+      log_record:
+        - 'body == "east-health"'
+
+exporters:
+  debug:
+    verbosity: basic
+
+service:
+  pipelines:
+    logs/in:
+      receivers: [otlp]
+      exporters: [routing]
+    logs/east:
+      receivers: [routing]
+      processors: [filter/health]
+      exporters: [debug]
+    logs/other:
+      receivers: [routing]
+      exporters: [debug]

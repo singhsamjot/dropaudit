@@ -9,6 +9,157 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
+func loadLogsRouting(root map[string]any, pipelines map[string]any, logs []string, connectors map[string]any) (*Pipeline, error) {
+	if len(connectors) != 1 {
+		return nil, fmt.Errorf("this version accepts one logs routing connector; found %d connectors", len(connectors))
+	}
+	var connectorID string
+	var connectorCfg any
+	for id, cfg := range connectors {
+		connectorID = id
+		connectorCfg = cfg
+	}
+	if componentType(connectorID) != "routing" {
+		return nil, fmt.Errorf("connectors are not covered in this version")
+	}
+	cfg, _ := connectorCfg.(map[string]any)
+	if cfg == nil {
+		cfg = map[string]any{}
+	}
+	if err := refuseUnsupportedLogsRoutes(cfg, pipelines); err != nil {
+		return nil, err
+	}
+
+	input, destinations, err := logsRoutingPipelines(pipelines, logs, connectorID)
+	if err != nil {
+		return nil, err
+	}
+	named := map[string]struct{}{}
+	for _, dest := range destinations {
+		named[dest.Name] = struct{}{}
+	}
+	for _, name := range routeDestinations(cfg) {
+		if _, ok := named[name]; !ok {
+			return nil, fmt.Errorf("route destination %s is not a logs pipeline named by the routing connector", name)
+		}
+	}
+	for _, name := range stringList(cfg["default_pipelines"]) {
+		if _, ok := named[name]; !ok {
+			return nil, fmt.Errorf("route destination %s is not a logs pipeline named by the routing connector", name)
+		}
+	}
+
+	inputPipe, _ := pipelines[input].(map[string]any)
+	routing := &Routing{
+		Connector:        connectorID,
+		Input:            input,
+		InputProcessors:  stringList(inputPipe["processors"]),
+		Destinations:     destinations,
+		DefaultPipelines: stringList(cfg["default_pipelines"]),
+	}
+	return &Pipeline{
+		Name:       input,
+		Signal:     SignalLogs,
+		Processors: routing.InputProcessors,
+		Raw:        root,
+		Routing:    routing,
+	}, nil
+}
+
+func refuseUnsupportedLogsRoutes(cfg map[string]any, pipelines map[string]any) error {
+	defaults := stringList(cfg["default_pipelines"])
+	for _, name := range defaults {
+		if !isLogsPipeline(name) {
+			return fmt.Errorf("a route whose destination is not a logs pipeline is not covered in this version")
+		}
+		if _, ok := pipelines[name]; !ok {
+			return fmt.Errorf("route destination %s is not a logs pipeline named by the routing connector", name)
+		}
+	}
+	table, _ := cfg["table"].([]any)
+	if len(table) == 0 {
+		return fmt.Errorf("routing connector has no table")
+	}
+	for i, item := range table {
+		row, _ := item.(map[string]any)
+		if row == nil {
+			return fmt.Errorf("routing table[%d] is empty", i)
+		}
+		action, _ := row["action"].(string)
+		if strings.EqualFold(action, "copy") {
+			return fmt.Errorf("logs action: copy is not covered in this version")
+		}
+		if action != "" && !strings.EqualFold(action, "move") {
+			return fmt.Errorf("routing action %s is not covered in this version", action)
+		}
+		if err := refuseRequestMetadataRoute(row); err != nil {
+			return err
+		}
+		dests := stringList(row["pipelines"])
+		if len(dests) == 0 {
+			return fmt.Errorf("routing table[%d] names no pipelines", i)
+		}
+		for _, name := range dests {
+			if !isLogsPipeline(name) {
+				return fmt.Errorf("a route whose destination is not a logs pipeline is not covered in this version")
+			}
+			if _, ok := pipelines[name]; !ok {
+				return fmt.Errorf("route destination %s is not a logs pipeline named by the routing connector", name)
+			}
+		}
+	}
+	return nil
+}
+
+func logsRoutingPipelines(pipelines map[string]any, logs []string, connectorID string) (string, []DestPipeline, error) {
+	var inputs []string
+	var destinations []DestPipeline
+	for _, name := range logs {
+		pipe, _ := pipelines[name].(map[string]any)
+		if pipe == nil {
+			return "", nil, fmt.Errorf("logs pipeline %s is empty", name)
+		}
+		if listed := stringList(pipe["connectors"]); len(listed) > 0 {
+			return "", nil, fmt.Errorf("connectors are not covered in this version")
+		}
+		receivers := stringList(pipe["receivers"])
+		exporters := stringList(pipe["exporters"])
+		usesAsReceiver := contains(receivers, connectorID)
+		usesAsExporter := contains(exporters, connectorID)
+		if usesAsReceiver && usesAsExporter {
+			return "", nil, fmt.Errorf("a second routing connector is not covered in this version")
+		}
+		if usesAsExporter {
+			if len(exporters) != 1 {
+				return "", nil, fmt.Errorf("the input logs pipeline must export only to the routing connector")
+			}
+			inputs = append(inputs, name)
+			continue
+		}
+		if usesAsReceiver {
+			if len(receivers) != 1 {
+				return "", nil, fmt.Errorf("a routed logs pipeline must receive only from the routing connector")
+			}
+			if len(exporters) > 1 {
+				return "", nil, fmt.Errorf("fan-out from the input pipeline is not covered in this version")
+			}
+			destinations = append(destinations, DestPipeline{Name: name, Processors: stringList(pipe["processors"])})
+			continue
+		}
+		return "", nil, fmt.Errorf("this version audits one logs pipeline, or one logs routing connector; found extra pipeline %s", name)
+	}
+	if len(inputs) != 1 {
+		return "", nil, fmt.Errorf("this version accepts one input logs pipeline whose exporter is the routing connector")
+	}
+	if len(destinations) == 0 {
+		return "", nil, fmt.Errorf("the routing connector names no logs pipelines")
+	}
+	sort.Slice(destinations, func(i, j int) bool {
+		return destinations[i].Name < destinations[j].Name
+	})
+	return inputs[0], destinations, nil
+}
+
 func loadRouting(root map[string]any, pipelines map[string]any, traces []string, connectors map[string]any) (*Pipeline, error) {
 	if len(connectors) != 1 {
 		return nil, fmt.Errorf("this version accepts one traces routing connector; found %d connectors", len(connectors))

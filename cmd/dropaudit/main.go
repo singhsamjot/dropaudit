@@ -97,6 +97,10 @@ func runDemo(args []string) error {
 		{"Logs filter drops the health log", "logs-health-filter", ""},
 		{"Two identical health logs cannot be told apart", "logs-identical-health", ""},
 		{"Same health body with distinct span ids", "logs-distinct-span-ids", ""},
+		{"Log that matches a route and is exported", "logs-routing", ""},
+		{"Log that matches no route", "logs-route-unmatched", ""},
+		{"Routed log dropped by a destination filter", "logs-route-dest-filter", ""},
+		{"Two identical routed logs cannot be told apart", "logs-identical-routing", ""},
 	}
 	for _, c := range cases {
 		fmt.Printf("== %s ==\n", c.title)
@@ -190,25 +194,45 @@ func writeLogReport(report *audit.Report) error {
 		switch record.Result {
 		case audit.ResultExported:
 			fmt.Printf("  exported")
+			if record.Detail != "" {
+				fmt.Printf("  %s", record.Detail)
+			} else if record.Indistinguishable {
+				fmt.Printf("  these log records cannot be told apart")
+			}
 		case audit.ResultPartial:
 			fmt.Printf("  partial")
+			if record.Detail != "" {
+				fmt.Printf("  %s", record.Detail)
+			} else if record.Indistinguishable {
+				fmt.Printf("  these log records cannot be told apart")
+			}
 		case audit.ResultDropped:
 			fmt.Printf("  dropped")
 			writeDropFields(record.Processor, record.Cause, record.Condition, record.Policy, record.Detail)
 			if record.Indistinguishable && record.Condition != "" {
 				fmt.Printf("  these log records cannot be told apart")
 			}
-			fmt.Println()
-			continue
 		default:
 			fmt.Printf("  %s", record.Result)
-		}
-		if record.Detail != "" && record.Result != audit.ResultDropped {
-			fmt.Printf("  %s", record.Detail)
-		} else if record.Indistinguishable {
-			fmt.Printf("  these log records cannot be told apart")
+			if record.Detail != "" {
+				fmt.Printf("  %s", record.Detail)
+			} else if record.Indistinguishable {
+				fmt.Printf("  these log records cannot be told apart")
+			}
 		}
 		fmt.Println()
+		for _, dest := range record.Destinations {
+			fmt.Printf("  %s  %s", dest.Pipeline, dest.Result)
+			if dest.Result == audit.ResultDropped {
+				writeDropFields(dest.Processor, dest.Cause, dest.Condition, dest.Policy, dest.Detail)
+				if record.Indistinguishable && dest.Condition != "" {
+					fmt.Printf("  these log records cannot be told apart")
+				}
+			} else if dest.Detail != "" {
+				fmt.Printf("  %s", dest.Detail)
+			}
+			fmt.Println()
+		}
 	}
 	return nil
 }

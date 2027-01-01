@@ -1,0 +1,29 @@
+receivers:
+  otlp:
+    protocols:
+      http:
+        endpoint: 127.0.0.1:4318
+
+connectors:
+  routing:
+    default_pipelines: [logs/other]
+    table:
+      - context: resource
+        condition: attributes["service.name"] == "checkout"
+        pipelines: [logs/checkout]
+
+exporters:
+  debug:
+    verbosity: basic
+
+service:
+  pipelines:
+    logs/in:
+      receivers: [otlp]
+      exporters: [routing]
+    logs/checkout:
+      receivers: [routing]
+      exporters: [debug]
+    logs/other:
+      receivers: [routing]
+      exporters: [debug]

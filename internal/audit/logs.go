@@ -17,12 +17,13 @@ type conditionHit struct {
 }
 
 type routeHit struct {
-	Component string
-	Statement string
-	Condition string
-	SpanID    string
-	TraceID   string
-	Match     bool
+	Component   string
+	Statement   string
+	Condition   string
+	SpanID      string
+	TraceID     string
+	LogIdentity string
+	Match       bool
 }
 
 type logScan struct {
@@ -96,6 +97,7 @@ func scanLogs(logs string) logScan {
 						hit.SpanID, _ = capture.NormalizeID(stringField(span, "span_id"))
 						hit.TraceID, _ = capture.NormalizeID(stringField(span, "trace_id"))
 					}
+					hit.LogIdentity = capture.IdentityFromDebug(ctx)
 				}
 				scan.Routes = append(scan.Routes, hit)
 			}
@@ -197,6 +199,39 @@ func matchingCondition(scan logScan, component, traceID, spanID string) string {
 		if hit.SpanID == spanID && (hit.TraceID == "" || hit.TraceID == traceID) {
 			return hit.Condition
 		}
+	}
+	return ""
+}
+
+func matchingLogRouteCondition(scan logScan, component, identity string) string {
+	if identity == "" {
+		return ""
+	}
+	var matched []string
+	var evaluated []string
+	seenEval := map[string]struct{}{}
+	for _, hit := range scan.Routes {
+		if component != "" && hit.Component != component {
+			continue
+		}
+		if hit.LogIdentity != identity {
+			continue
+		}
+		if hit.Match && hit.Condition != "" {
+			matched = append(matched, hit.Condition)
+		}
+		if hit.Condition != "" {
+			if _, ok := seenEval[hit.Condition]; !ok {
+				seenEval[hit.Condition] = struct{}{}
+				evaluated = append(evaluated, hit.Condition)
+			}
+		}
+	}
+	if len(matched) == 1 {
+		return matched[0]
+	}
+	if len(matched) == 0 && len(evaluated) == 1 {
+		return evaluated[0]
 	}
 	return ""
 }
