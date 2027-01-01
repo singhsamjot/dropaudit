@@ -57,22 +57,106 @@ func applyLogDedupPrefix(fates *[]logFate, next []capture.LogRecord, processor s
 // followDedupedLogs keeps a log_dedup survivor on later prefixes. Each replay
 // remints the aggregated timestamp, so later prefixes are followed by the
 // fields that survivor kept, not by a timestamp from an earlier prefix.
+// A later rewrite of those fields is paired to the leftover this prefix
+// exported. The command does not invent a log identity.
 func followDedupedLogs(fates *[]logFate, next []capture.LogRecord, processor string) {
+	matched := make([]bool, len(next))
+	var goneIdx []int
 	for i := range *fates {
 		fate := &(*fates)[i]
 		if !fate.Seen || !fate.Deduped || fate.DropProcessor != "" || fate.Ambiguous {
 			continue
 		}
-		if survivor, ok := logDedupSurvivor(next, fate.Current); ok {
+		if idx, survivor, ok := findLogDedupSurvivor(next, matched, fate.Current, true); ok {
+			fate.Current = survivor
+			matched[idx] = true
+			continue
+		}
+		if idx, survivor, ok := findLogDedupSurvivor(next, matched, fate.Capture, true); ok {
+			fate.Current = survivor
+			matched[idx] = true
+			continue
+		}
+		if _, survivor, ok := findLogDedupSurvivor(next, matched, fate.Current, false); ok {
 			fate.Current = survivor
 			continue
 		}
-		if survivor, ok := logDedupSurvivor(next, fate.Capture); ok {
+		if _, survivor, ok := findLogDedupSurvivor(next, matched, fate.Capture, false); ok {
 			fate.Current = survivor
 			continue
 		}
-		fate.DropProcessor = processor
+		goneIdx = append(goneIdx, i)
 	}
+	if len(goneIdx) == 0 {
+		return
+	}
+	var born []capture.LogRecord
+	for i, record := range next {
+		if !matched[i] {
+			born = append(born, record)
+		}
+	}
+	groups := groupDedupedGone(*fates, goneIdx)
+	gone := make([]capture.LogRecord, len(groups))
+	for i, group := range groups {
+		gone[i] = group.record
+	}
+	pairs, ambiguous := pairRewritten(gone, born)
+	for gi, group := range groups {
+		for _, idx := range group.idxs {
+			fate := &(*fates)[idx]
+			if bi, ok := pairs[gi]; ok {
+				fate.Current = born[bi]
+				fate.Rewriters = append(fate.Rewriters, processor)
+				continue
+			}
+			if ambiguous && len(born) > 0 {
+				fate.Ambiguous = true
+				fate.Rewriters = append(fate.Rewriters, processor)
+				continue
+			}
+			fate.DropProcessor = processor
+		}
+	}
+}
+
+func findLogDedupSurvivor(candidates []capture.LogRecord, matched []bool, record capture.LogRecord, unusedOnly bool) (int, capture.LogRecord, bool) {
+	for i, candidate := range candidates {
+		if unusedOnly && i < len(matched) && matched[i] {
+			continue
+		}
+		if logDedupSurvivorMatch(record, candidate) {
+			return i, candidate, true
+		}
+	}
+	return 0, capture.LogRecord{}, false
+}
+
+type dedupedGoneGroup struct {
+	idxs   []int
+	record capture.LogRecord
+}
+
+func groupDedupedGone(fates []logFate, goneIdx []int) []dedupedGoneGroup {
+	var groups []dedupedGoneGroup
+	index := map[string]int{}
+	for _, idx := range goneIdx {
+		key := dedupedGoneKey(fates[idx])
+		if i, ok := index[key]; ok {
+			groups[i].idxs = append(groups[i].idxs, idx)
+			continue
+		}
+		index[key] = len(groups)
+		groups = append(groups, dedupedGoneGroup{idxs: []int{idx}, record: fates[idx].Current})
+	}
+	return groups
+}
+
+func dedupedGoneKey(fate logFate) string {
+	if fate.Current.Identity != "" {
+		return "id:" + fate.Current.Identity
+	}
+	return "body:" + fate.Current.Body + "\x00" + fate.Current.SpanID + "\x00" + fate.Current.TraceID + "\x00" + canonicalAttrs(fate.Current.Attributes)
 }
 
 func logDedupSurvivor(candidates []capture.LogRecord, record capture.LogRecord) (capture.LogRecord, bool) {
