@@ -229,6 +229,16 @@ func (p *Pipeline) WaitFor(ids []string) time.Duration {
 			if d+time.Second > wait {
 				wait = d + time.Second
 			}
+		case "log_dedup", "logdedup":
+			d := 10 * time.Second
+			if cfg != nil {
+				if parsed, ok := parseDuration(cfg["interval"]); ok {
+					d = parsed
+				}
+			}
+			if d+time.Second > wait {
+				wait = d + time.Second
+			}
 		}
 	}
 	return wait

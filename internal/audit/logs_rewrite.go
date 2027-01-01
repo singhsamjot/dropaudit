@@ -15,6 +15,7 @@ type logFate struct {
 	Rewriters     []string
 	DropProcessor string
 	Ambiguous     bool
+	Deduped       bool
 	Seen          bool
 }
 
@@ -46,11 +47,17 @@ func followLogFates(records []capture.LogRecord, prefixes [][]capture.LogRecord,
 }
 
 func applyLogPrefix(fates *[]logFate, next []capture.LogRecord, processor string) {
+	if isLogDedupProcessor(processor) {
+		applyLogDedupPrefix(fates, next, processor)
+		return
+	}
+	followDedupedLogs(fates, next, processor)
 	remain := countLogs(next)
+	consumeDedupedSurvivors(*fates, remain)
 	var goneIdx []int
 	for i := range *fates {
 		fate := &(*fates)[i]
-		if !fate.Seen || fate.DropProcessor != "" || fate.Ambiguous {
+		if !fate.Seen || fate.DropProcessor != "" || fate.Ambiguous || fate.Deduped {
 			continue
 		}
 		id := fate.Current.Identity

@@ -81,3 +81,52 @@ func TestIdenticalRewrittenLogsStayIndistinguishable(t *testing.T) {
 		t.Fatalf("pairs = %v", pairs)
 	}
 }
+
+func TestLogDedupSurvivorDoesNotInventAnIdentity(t *testing.T) {
+	original := capture.LogRecord{
+		Body:       "health check",
+		SpanID:     "2222222222222222",
+		Attributes: map[string]string{"http.route": "/health"},
+	}
+	survivor := capture.LogRecord{
+		Body:         "health check",
+		SpanID:       "1111111111111111",
+		TimeUnixNano: "9",
+		Attributes:   map[string]string{"http.route": "/health", "log_count": "2"},
+	}
+	if logDedupSurvivorMatch(original, survivor) {
+		t.Fatal("a survivor with another span id was treated as this log record")
+	}
+	kept := original
+	kept.SpanID = "1111111111111111"
+	if !logDedupSurvivorMatch(kept, survivor) {
+		t.Fatal("the kept span id should pair to the survivor this export carried")
+	}
+}
+
+func TestFollowLogFatesNamesAFilterAfterLogDedupWhenTheSurvivorIsGone(t *testing.T) {
+	records := []capture.LogRecord{
+		{Body: "health check", TimeUnixNano: "1", Identity: "health", Attributes: map[string]string{"http.route": "/health"}},
+		{Body: "cart ok", TimeUnixNano: "2", Identity: "cart", Attributes: map[string]string{"http.route": "/cart"}},
+	}
+	prefixes := [][]capture.LogRecord{
+		records,
+		{
+			{Body: "health check", TimeUnixNano: "10", Identity: "health-dedup-1", Attributes: map[string]string{"http.route": "/health", "log_count": "1"}},
+			{Body: "cart ok", TimeUnixNano: "10", Identity: "cart-dedup-1", Attributes: map[string]string{"http.route": "/cart", "log_count": "1"}},
+		},
+		{
+			{Body: "cart ok", TimeUnixNano: "20", Identity: "cart-dedup-2", Attributes: map[string]string{"http.route": "/cart", "log_count": "1"}},
+		},
+	}
+	fates := followLogFates(records, prefixes, []string{"log_dedup", "filter/health"})
+	if fates[0].DropProcessor != "filter/health" {
+		t.Fatalf("health drop processor = %q", fates[0].DropProcessor)
+	}
+	if fates[0].Deduped && fates[0].DropProcessor == "" {
+		t.Fatal("filtered health survivor stayed rewritten")
+	}
+	if fates[1].DropProcessor != "" || !fates[1].Deduped {
+		t.Fatalf("cart fate = %+v", fates[1])
+	}
+}

@@ -147,6 +147,12 @@ func runDemo(args []string) error {
 		{"Destination transform rewrites a routed log and does not drop it", "logs-route-dest-rewrite", ""},
 		{"Copy destination rewrite is reported from that export", "logs-route-copy-dest-rewrite", ""},
 		{"Destination rewrite then a filter names the filter", "logs-route-dest-rewrite-filter", ""},
+		{"log_dedup reports identical health logs from the export", "logs-log-dedup", ""},
+		{"log_dedup omits a health log whose span id left the export", "logs-log-dedup-distinct-span-ids", ""},
+		{"log_dedup then a health filter names the filter", "logs-log-dedup-filter-health", ""},
+		{"log_dedup then a health filter names the filter for a distinct health log", "logs-log-dedup-distinct-filter", ""},
+		{"Destination log_dedup reports identical health logs from that export", "logs-log-dedup-route", ""},
+		{"Destination log_dedup then a health filter names the filter", "logs-log-dedup-route-filter", ""},
 	}
 	for _, c := range cases {
 		fmt.Printf("== %s ==\n", c.title)
