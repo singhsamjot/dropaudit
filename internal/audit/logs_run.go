@@ -3,6 +3,7 @@ package audit
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	"github.com/singhsamjot/dropaudit/internal/capture"
 	"github.com/singhsamjot/dropaudit/internal/collector"
@@ -269,13 +270,17 @@ func runLogsRouting(ctx context.Context, opt Options, pipe *config.Pipeline, pay
 	}
 
 	destPrefix := map[string][]map[string]int{}
+	destFates := map[string][]logFate{}
 	for _, dest := range pipe.Routing.Destinations {
 		if !destDroppedReceivedLogs(records, dest.Name, routed, full) {
 			continue
 		}
 		prefix := make([]map[string]int, len(dest.Processors)+1)
+		prefixRecords := make([][]capture.LogRecord, len(dest.Processors)+1)
 		prefix[0] = countLogs(pipelineLogExport(routed, dest.Name))
+		prefixRecords[0] = pipelineLogExport(routed, dest.Name)
 		prefix[len(dest.Processors)] = countLogs(pipelineLogExport(full, dest.Name))
+		prefixRecords[len(dest.Processors)] = pipelineLogExport(full, dest.Name)
 		for n := 1; n < len(dest.Processors); n++ {
 			counts := pipe.Routing.FullDestCounts()
 			counts[dest.Name] = n
@@ -287,13 +292,16 @@ func runLogsRouting(ctx context.Context, opt Options, pipe *config.Pipeline, pay
 				return nil, fmt.Errorf("replay %s with %d processors: %w", dest.Name, n, err)
 			}
 			prefix[n] = countLogs(pipelineLogExport(run, dest.Name))
+			prefixRecords[n] = pipelineLogExport(run, dest.Name)
 		}
 		destPrefix[dest.Name] = prefix
+		destFates[dest.Name] = followLogFates(prefixRecords[0], prefixRecords, dest.Processors)
 	}
 
 	report := &Report{Collector: opt.Collector.Version, Logs: []LogResult{}, signal: config.SignalLogs}
+	destSeen := map[string]int{}
 	for i, record := range records {
-		report.Logs = append(report.Logs, attributeLogRouting(record, groups[record.Identity], pipe, inputPipe, inputPrefix, routed, destPrefix, full, fullScan, fateByIndex(inputFates, i), inputFates))
+		report.Logs = append(report.Logs, attributeLogRouting(record, groups[record.Identity], pipe, inputPipe, inputPrefix, routed, destPrefix, destFates, destSeen, full, fullScan, fateByIndex(inputFates, i), inputFates))
 	}
 	return report, nil
 }
@@ -310,7 +318,7 @@ func destDroppedReceivedLogs(records []capture.LogRecord, destName string, route
 	return false
 }
 
-func attributeLogRouting(record capture.LogRecord, group logGroup, pipe, inputPipe *config.Pipeline, inputPrefix []map[string]int, routed *collector.Result, destPrefix map[string][]map[string]int, full *collector.Result, scan logScan, fate logFate, fates []logFate) LogResult {
+func attributeLogRouting(record capture.LogRecord, group logGroup, pipe, inputPipe *config.Pipeline, inputPrefix []map[string]int, routed *collector.Result, destPrefix map[string][]map[string]int, destFates map[string][]logFate, destSeen map[string]int, full *collector.Result, scan logScan, fate logFate, fates []logFate) LogResult {
 	if fate.Seen && (fate.DropProcessor != "" || fate.Ambiguous) {
 		return attributeLog(record, group, inputPipe, inputPrefix, full, scan, fate, fates)
 	}
@@ -368,14 +376,56 @@ func attributeLogRouting(record capture.LogRecord, group logGroup, pipe, inputPi
 	exported := 0
 	dropped := 0
 	var lastDrop DestResult
+	var destRewriters []string
+	var destCurrent capture.LogRecord
+	destRewritten := false
 	for _, destName := range destNames {
+		destFate := destFateFor(match, destName, destFates, destSeen)
+		current := match
+		if destFate.Seen && destFate.Current.Identity != "" {
+			current = destFate.Current
+		}
+		destExport := countLogs(pipelineLogExport(full, destName))
 		destResult := DestResult{Pipeline: destName, Result: ResultExported}
-		if countLogs(pipelineLogExport(full, destName))[match.Identity] >= group.Count || countLogs(pipelineLogExport(full, destName))[record.Identity] >= group.Count {
+		if destFate.Seen && destFate.Ambiguous {
+			exported++
+			destRewritten = true
+			destRewriters = append(destRewriters, destFate.Rewriters...)
+			destCurrent = current
+			out.Indistinguishable = true
+			destResult = DestResult{
+				Pipeline:  destName,
+				Result:    ResultRewritten,
+				Processor: rewriteProcessors(append([]string{}, fate.Rewriters...)),
+				Cause:     CauseUnknown,
+				Detail:    withIndistinguishable(true, "these log records cannot be told apart"),
+			}
+			if destResult.Processor == "" {
+				destResult.Processor = rewriteProcessors(destFate.Rewriters)
+			}
+			out.Destinations = append(out.Destinations, destResult)
+			continue
+		}
+		if destFate.DropProcessor == "" && destExport[current.Identity] >= group.Count {
+			exported++
+			if destFate.Seen && len(destFate.Rewriters) > 0 && current.Identity != match.Identity {
+				destRewritten = true
+				destRewriters = append(destRewriters, destFate.Rewriters...)
+				destCurrent = current
+				destResult = destRewrittenResult(destName, record, current, fate, destFate, destFates[destName], group)
+				if destResult.Detail != "" && strings.Contains(destResult.Detail, "cannot be told apart") {
+					out.Indistinguishable = true
+				}
+			}
+			out.Destinations = append(out.Destinations, destResult)
+			continue
+		}
+		if destExport[match.Identity] >= group.Count || destExport[record.Identity] >= group.Count {
 			exported++
 			out.Destinations = append(out.Destinations, destResult)
 			continue
 		}
-		if countLogs(pipelineLogExport(full, destName))[match.Identity] > 0 || countLogs(pipelineLogExport(full, destName))[record.Identity] > 0 {
+		if destExport[current.Identity] > 0 || destExport[match.Identity] > 0 || destExport[record.Identity] > 0 {
 			dropped++
 			destResult = DestResult{
 				Pipeline: destName,
@@ -389,7 +439,7 @@ func attributeLogRouting(record capture.LogRecord, group logGroup, pipe, inputPi
 		dropped++
 		dest, _ := pipe.Routing.DestByName(destName)
 		destPipe := &config.Pipeline{Name: dest.Name, Signal: config.SignalLogs, Processors: dest.Processors, Raw: pipe.Raw}
-		attr := attributeLog(match, group, destPipe, destPrefix[dest.Name], full, scan, logFate{}, nil)
+		attr := attributeLog(match, group, destPipe, destPrefix[dest.Name], destLogResult(full, destName), scan, destFate, destFates[destName])
 		destResult = DestResult{
 			Pipeline:  destName,
 			Result:    ResultDropped,
@@ -399,14 +449,34 @@ func attributeLogRouting(record capture.LogRecord, group logGroup, pipe, inputPi
 			Policy:    attr.Policy,
 			Detail:    attr.Detail,
 		}
+		if attr.Result == ResultRewritten {
+			dropped--
+			exported++
+			destRewritten = true
+			destRewriters = append(destRewriters, destFate.Rewriters...)
+			if destFate.Current.Identity != "" {
+				destCurrent = destFate.Current
+			}
+			destResult.Result = ResultRewritten
+			lastDrop = DestResult{}
+			out.Destinations = append(out.Destinations, destResult)
+			continue
+		}
 		lastDrop = destResult
 		out.Destinations = append(out.Destinations, destResult)
 	}
 	switch {
 	case exported > 0 && dropped == 0:
-		if len(fate.Rewriters) > 0 {
+		if len(fate.Rewriters) > 0 || destRewritten {
 			rewritten := rewrittenOrExported(record, match, group, fate, fates)
+			if destRewritten {
+				rewritten = rewrittenFromDestinations(record, match, destCurrent, group, fate, destRewriters, destFates)
+			}
 			rewritten.Destinations = out.Destinations
+			if out.Indistinguishable {
+				rewritten.Indistinguishable = true
+				rewritten.Detail = withIndistinguishable(true, rewritten.Detail)
+			}
 			return rewritten
 		}
 		out.Result = ResultExported
@@ -430,6 +500,89 @@ func attributeLogRouting(record capture.LogRecord, group logGroup, pipe, inputPi
 		out.Result = ResultPartial
 		out.Detail = withIndistinguishable(out.Indistinguishable, "a destination exported this log record and another destination dropped it")
 	}
+	return out
+}
+
+func destFateFor(match capture.LogRecord, destName string, destFates map[string][]logFate, destSeen map[string]int) logFate {
+	fates := destFates[destName]
+	if len(fates) == 0 {
+		return logFate{}
+	}
+	key := destName + "\x00" + match.Identity
+	n := destSeen[key]
+	destSeen[key]++
+	found := 0
+	for _, fate := range fates {
+		if fate.Capture.Identity != match.Identity {
+			continue
+		}
+		if found == n {
+			return fate
+		}
+		found++
+	}
+	return logFate{}
+}
+
+func destLogResult(full *collector.Result, destName string) *collector.Result {
+	if full == nil {
+		return &collector.Result{}
+	}
+	return &collector.Result{
+		ExportedLogs:           pipelineLogExport(full, destName),
+		ExportedLogsByPipeline: full.ExportedLogsByPipeline,
+		Logs:                   full.Logs,
+		HTTPStatus:             full.HTTPStatus,
+		HTTPBody:               full.HTTPBody,
+		Refused:                full.Refused,
+	}
+}
+
+func destRewrittenResult(destName string, record, current capture.LogRecord, inputFate, destFate logFate, destFates []logFate, group logGroup) DestResult {
+	processors := append([]string{}, inputFate.Rewriters...)
+	processors = append(processors, destFate.Rewriters...)
+	out := DestResult{
+		Pipeline:  destName,
+		Result:    ResultRewritten,
+		Processor: rewriteProcessors(destFate.Rewriters),
+		Cause:     CauseRewrite,
+		Detail:    rewrittenDetail(record, current),
+	}
+	if out.Processor == "" {
+		out.Processor = rewriteProcessors(processors)
+	}
+	if destFate.Ambiguous {
+		out.Cause = CauseUnknown
+		out.Detail = withIndistinguishable(true, "these log records cannot be told apart")
+		return out
+	}
+	if countFinalIdentity(destFates, current.Identity) > 1 || group.Count > 1 {
+		out.Detail = withIndistinguishable(true, out.Detail)
+	}
+	return out
+}
+
+func rewrittenFromDestinations(record, match, destCurrent capture.LogRecord, group logGroup, fate logFate, destRewriters []string, destFates map[string][]logFate) LogResult {
+	current := destCurrent
+	if current.Identity == "" {
+		current = match
+	}
+	out := rewrittenOrExported(record, current, group, fate, nil)
+	processors := append([]string{}, fate.Rewriters...)
+	processors = append(processors, destRewriters...)
+	out.Result = ResultRewritten
+	out.Processor = rewriteProcessors(processors)
+	out.Cause = CauseRewrite
+	out.Detail = rewrittenDetail(record, current)
+	for _, fates := range destFates {
+		if countFinalIdentity(fates, current.Identity) > 1 {
+			out.Indistinguishable = true
+		}
+	}
+	if group.Count > 1 {
+		out.Indistinguishable = true
+	}
+	out.Detail = withIndistinguishable(out.Indistinguishable, out.Detail)
 	return out
 }
 
@@ -503,6 +656,9 @@ func withIndistinguishable(flag bool, detail string) string {
 	}
 	if detail == "" {
 		return indistinguishableDetail()
+	}
+	if strings.Contains(detail, indistinguishableDetail()) {
+		return detail
 	}
 	return detail + "; " + indistinguishableDetail()
 }

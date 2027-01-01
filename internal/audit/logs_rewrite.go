@@ -23,7 +23,7 @@ func followLogFates(records []capture.LogRecord, prefixes [][]capture.LogRecord,
 	for i, record := range records {
 		fates[i] = logFate{Capture: record, Current: record}
 	}
-	if len(prefixes) == 0 || prefixes[0] == nil {
+	if len(prefixes) == 0 {
 		return fates
 	}
 	used := map[string]int{}
@@ -37,7 +37,7 @@ func followLogFates(records []capture.LogRecord, prefixes [][]capture.LogRecord,
 		}
 	}
 	for p, proc := range processors {
-		if p+1 >= len(prefixes) || prefixes[p] == nil || prefixes[p+1] == nil {
+		if p+1 >= len(prefixes) {
 			break
 		}
 		applyLogPrefix(&fates, prefixes[p+1], proc)

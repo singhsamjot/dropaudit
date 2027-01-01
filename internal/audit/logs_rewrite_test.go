@@ -40,6 +40,30 @@ func TestPairRewrittenDoesNotInventAnID(t *testing.T) {
 	}
 }
 
+func TestFollowLogFatesNamesAFilterAfterARewriteWhenTheExportIsEmpty(t *testing.T) {
+	records := []capture.LogRecord{
+		{Body: "east-1", TimeUnixNano: "1700000000000000000", Identity: "east"},
+	}
+	prefixes := [][]capture.LogRecord{
+		{{Body: "east-1", TimeUnixNano: "1700000000000000000", Identity: "east"}},
+		{{Body: "rewritten", TimeUnixNano: "1700000000000000000", Identity: "rewritten"}},
+		nil,
+	}
+	fates := followLogFates(records, prefixes, []string{"transform/dest", "filter/rewritten"})
+	if len(fates) != 1 {
+		t.Fatalf("fates = %+v", fates)
+	}
+	if fates[0].DropProcessor != "filter/rewritten" {
+		t.Fatalf("drop processor = %q", fates[0].DropProcessor)
+	}
+	if fates[0].Current.Body != "rewritten" {
+		t.Fatalf("rewritten identity body = %q", fates[0].Current.Body)
+	}
+	if len(fates[0].Rewriters) != 1 || fates[0].Rewriters[0] != "transform/dest" {
+		t.Fatalf("rewriters = %v", fates[0].Rewriters)
+	}
+}
+
 func TestIdenticalRewrittenLogsStayIndistinguishable(t *testing.T) {
 	gone := []capture.LogRecord{
 		{Body: "health check", TimeUnixNano: "1", Identity: "same"},
