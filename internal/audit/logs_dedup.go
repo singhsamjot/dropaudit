@@ -279,7 +279,8 @@ func logRecordInExport(exported []capture.LogRecord, record capture.LogRecord) b
 
 // rewrittenLogStillExported reports whether this export still carried a
 // rewritten form of the record. Pairing prefers a span id when both records
-// carry one, then the body. The command does not invent a log identity.
+// carry one, then the body, then fields the capture still carries. The
+// command does not invent a log identity.
 func rewrittenLogStillExported(exported []capture.LogRecord, fate logFate, record capture.LogRecord) bool {
 	if logRecordInExport(exported, fate.Current) || logRecordInExport(exported, record) {
 		return true
@@ -297,6 +298,12 @@ func rewrittenLogExportMatch(original, candidate capture.LogRecord) bool {
 		return original.SpanID == candidate.SpanID
 	}
 	if original.Body != "" && original.Body == candidate.Body {
+		return true
+	}
+	if original.TimeUnixNano != "" && original.TimeUnixNano == candidate.TimeUnixNano {
+		return true
+	}
+	if key := logKeptPairKey(original); key != "" && key == logKeptPairKey(candidate) {
 		return true
 	}
 	return false

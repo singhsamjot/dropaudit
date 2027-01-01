@@ -1,0 +1,35 @@
+receivers:
+  otlp:
+    protocols:
+      http:
+        endpoint: 127.0.0.1:4318
+
+connectors:
+  routing:
+    default_pipelines: [logs/app]
+    table:
+      - condition: log.attributes["http.route"] == "/never"
+        pipelines: [logs/app]
+
+processors:
+  transform/all:
+    error_mode: ignore
+    log_statements:
+      - context: log
+        statements:
+          - set(body, "rewritten")
+          - set(time_unix_nano, time_unix_nano + 1)
+
+exporters:
+  debug:
+    verbosity: basic
+
+service:
+  pipelines:
+    logs/in:
+      receivers: [otlp]
+      exporters: [routing]
+    logs/app:
+      receivers: [routing]
+      processors: [transform/all]
+      exporters: [debug]
