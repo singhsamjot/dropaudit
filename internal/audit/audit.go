@@ -616,6 +616,27 @@ func attributeRouting(span capture.Span, pipe, inputPipe *config.Pipeline, input
 		destSpans := pipelineExportedSpans(full, destName)
 		receivedSpans := pipelineExportedSpans(routed, destName)
 		destResult := DestResult{Pipeline: destName, Result: ResultExported}
+		// Fan-out looks for the capture identity of a collapsed span.
+		fanoutCurrent := current
+		if destFate.Collapsed {
+			fanoutCurrent = match
+			destPipe := &config.Pipeline{Name: dest.Name, Processors: dest.Processors, Raw: pipe.Raw}
+			attr := attribute(match, destPipe, destPrefix[dest.Name], destSpanResult(full, destName), scan, destFate)
+			attr.TraceID = span.TraceID
+			attr.SpanID = span.SpanID
+			attr.Name = span.Name
+			destResult = DestResult{
+				Pipeline:  destName,
+				Result:    ResultDropped,
+				Processor: attr.Processor,
+				Cause:     attr.Cause,
+				Condition: attr.Condition,
+				Policy:    attr.Policy,
+				Detail:    attr.Detail,
+			}
+			exported, dropped, lastDrop = appendFanoutDestinations(&out, dest, destResult, span, match, fanoutCurrent, siblings, routed, full, exported, dropped, lastDrop)
+			continue
+		}
 		currentMatch := destExportedSpanMatch(destSpans, receivedSpans, current, siblings)
 		if destFate.Seen && destFate.Ambiguous || currentMatch.Ambiguous {
 			destRewritten = true
