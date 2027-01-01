@@ -1654,6 +1654,104 @@ func TestDestinationSpanPruningFanoutNamesEveryExporterThatExportedTheParent(t *
 	}
 }
 
+func TestInputSpanPruningKeepsTheParentAndDropsCollapsedLeaves(t *testing.T) {
+	report := runFixture(t, "span-pruning-route-input", nil)
+	got := bySpan(report)
+	parent := got["1111111111111111"]
+	if parent.Result != ResultExported {
+		t.Fatalf("parent span = %+v", parent)
+	}
+	assertDestinations(t, parent, ResultExported, map[string]string{"traces/app": ResultExported})
+	for _, id := range fiveLeafIDs() {
+		leaf := got[id]
+		if leaf.Result == ResultExported {
+			t.Fatalf("collapsed leaf %s was reported as exported: %+v", id, leaf)
+		}
+		if leaf.Processor == "routing" {
+			t.Fatalf("collapsed leaf %s named the routing connector: %+v", id, leaf)
+		}
+		assertCollapsedDestination(t, leaf, "traces/app")
+	}
+}
+
+func TestInputSpanPruningCollapsedLeafSpanIDExplainsTheCaptureSpan(t *testing.T) {
+	report := runFixture(t, "span-pruning-route-input", []string{"0000000000000002"})
+	if len(report.Spans) != 1 {
+		t.Fatalf("spans = %+v", report.Spans)
+	}
+	got := report.Spans[0]
+	if got.Result == ResultExported {
+		t.Fatalf("collapsed leaf was reported as exported: %+v", got)
+	}
+	assertCollapsedDestination(t, got, "traces/app")
+}
+
+func TestInputSpanPruningSummarySpanIDStaysNotInCapture(t *testing.T) {
+	bin := requireCollector(t)
+	root := filepath.Join("..", "..", "fixtures", "span-pruning-route-input")
+	pipe, err := config.Load(filepath.Join(root, "collector.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	captureFile, err := capture.LoadCapture(filepath.Join(root, "capture.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	payloads := make([][]byte, len(captureFile.Docs))
+	for i, doc := range captureFile.Docs {
+		payloads[i] = doc
+	}
+	full, err := collector.ReplayRouting(context.Background(), bin, pipe, collector.RoutingPlan{
+		InputCount: len(pipe.Routing.InputProcessors),
+		DestCount:  pipe.Routing.FullDestCounts(),
+	}, payloads)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var summaryID string
+	for _, span := range pipelineExportedSpans(full, "traces/app") {
+		if span.Name == "SELECT" {
+			if span.SpanID == "0000000000000002" || span.SpanID == "0000000000000003" || span.SpanID == "0000000000000004" || span.SpanID == "0000000000000005" || span.SpanID == "0000000000000006" {
+				t.Fatalf("original SELECT span id stayed in the destination export: %+v", span)
+			}
+			summaryID = span.SpanID
+		}
+	}
+	if summaryID == "" {
+		t.Fatal("this Collector did not export a summary SELECT span from traces/app")
+	}
+	report := runFixture(t, "span-pruning-route-input", []string{summaryID})
+	if len(report.Spans) != 1 {
+		t.Fatalf("spans = %+v", report.Spans)
+	}
+	if report.Spans[0].Result != ResultNotInCapture {
+		t.Fatalf("summary span id = %+v", report.Spans[0])
+	}
+}
+
+func TestInputSpanPruningThenSelectFilterNamesTheFilter(t *testing.T) {
+	report := runFixture(t, "span-pruning-route-input-filter-select", nil)
+	got := bySpan(report)
+	parent := got["1111111111111111"]
+	if parent.Result != ResultExported {
+		t.Fatalf("parent span = %+v", parent)
+	}
+	assertDestinations(t, parent, ResultExported, map[string]string{"traces/app": ResultExported})
+	for _, id := range fiveLeafIDs() {
+		leaf := got[id]
+		if leaf.Result != ResultDropped || leaf.Processor != "filter/select" {
+			t.Fatalf("collapsed leaf %s = %+v", id, leaf)
+		}
+		if leaf.Condition != `name == "SELECT"` {
+			t.Fatalf("collapsed leaf %s condition = %q", id, leaf.Condition)
+		}
+		dest := destByName(leaf, "traces/app")
+		if dest.Result != ResultDropped || dest.Processor != "filter/select" {
+			t.Fatalf("collapsed leaf %s destination = %+v", id, dest)
+		}
+	}
+}
+
 func TestSpanPruningBelowThresholdKeepsOriginalLeavesExported(t *testing.T) {
 	report := runFixture(t, "span-pruning-below-threshold", nil)
 	got := bySpan(report)

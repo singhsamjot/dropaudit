@@ -551,6 +551,9 @@ func destNeedsPrefixReplay(destName string, routed, full *collector.Result) bool
 }
 
 func attributeRouting(span capture.Span, pipe, inputPipe *config.Pipeline, inputPrefix []map[string]capture.Span, routed *collector.Result, destPrefix map[string][]map[string]capture.Span, destFates map[string][]spanFate, full *collector.Result, scan logScan, fate spanFate, siblings []capture.Span) SpanResult {
+	if fate.Collapsed {
+		return attributeInputCollapsed(span, pipe, inputPipe, inputPrefix, routed, destPrefix, destFates, full, scan, fate, siblings)
+	}
 	if fate.Seen && (fate.DropProcessor != "" || fate.Ambiguous) {
 		return attributeSpan(span, inputPipe, inputPrefix, full, scan, fate, siblings)
 	}
@@ -726,6 +729,124 @@ func attributeRouting(span capture.Span, pipe, inputPipe *config.Pipeline, input
 		out.Detail = "a destination exported this span and another destination dropped it"
 	}
 	return out
+}
+
+// attributeInputCollapsed reports a span_pruning collapse on the routing input
+// pipeline. The original leaf never reached a destination. The summary this
+// Collector minted is paired by parent and kept attributes, because that
+// summary id changes on each replay. A later destination filter that omits
+// the summary is named for those collapsed leaves. The command does not
+// invent a span id.
+func attributeInputCollapsed(span capture.Span, pipe, inputPipe *config.Pipeline, inputPrefix []map[string]capture.Span, routed *collector.Result, destPrefix map[string][]map[string]capture.Span, destFates map[string][]spanFate, full *collector.Result, scan logScan, fate spanFate, siblings []capture.Span) SpanResult {
+	prune := inputSpanPruningProcessor(pipe)
+	collapsed := fate
+	if collapsed.DropProcessor == "" {
+		collapsed.DropProcessor = prune
+	}
+	destNames := collapsedReceivingPipelines(span, pipe.Routing, routed)
+	if len(destNames) == 0 {
+		return attribute(span, inputPipe, inputPrefix, full, scan, collapsed)
+	}
+
+	out := SpanResult{
+		TraceID: span.TraceID,
+		SpanID:  span.SpanID,
+		Name:    span.Name,
+	}
+	exported := 0
+	dropped := 0
+	var lastDrop DestResult
+	for _, destName := range destNames {
+		dest, _ := pipe.Routing.DestByName(destName)
+		received := pipelineExportedSpans(routed, destName)
+		summary, _ := receivedSummaryForCollapsed(span, received)
+		destFate := spanFate{}
+		if len(dest.Processors) > 0 {
+			destFate = spanFateForDest(destFates[destName], summary)
+		}
+		dropFate := spanFate{
+			Capture:   span,
+			Current:   summary,
+			Collapsed: true,
+			Seen:      true,
+		}
+		if destFate.DropProcessor != "" {
+			dropFate.DropProcessor = destFate.DropProcessor
+			if destFate.Current.SpanID != "" {
+				dropFate.Current = destFate.Current
+			}
+		} else if matchingSummaryIndex(pipelineExportedSpans(full, destName), pipelineExportedSpans(full, destName), span) >= 0 {
+			dropFate.DropProcessor = prune
+		} else if destFate.Seen && destFate.Current.SpanID != "" {
+			dropFate.Current = destFate.Current
+			dropFate.DropProcessor = prune
+		} else {
+			dropFate.DropProcessor = prune
+		}
+		destPipe := &config.Pipeline{Name: dest.Name, Processors: dest.Processors, Raw: pipe.Raw}
+		attr := attribute(span, destPipe, destPrefix[destName], destSpanResult(full, destName), scan, dropFate)
+		attr.TraceID = span.TraceID
+		attr.SpanID = span.SpanID
+		attr.Name = span.Name
+		destResult := DestResult{
+			Pipeline:  destName,
+			Result:    ResultDropped,
+			Processor: attr.Processor,
+			Cause:     attr.Cause,
+			Condition: attr.Condition,
+			Policy:    attr.Policy,
+			Detail:    attr.Detail,
+		}
+		exported, dropped, lastDrop = appendFanoutDestinations(&out, dest, destResult, span, span, span, siblings, routed, full, exported, dropped, lastDrop)
+	}
+	switch {
+	case exported > 0 && dropped == 0:
+		out.Result = ResultExported
+	case exported == 0 && dropped > 0:
+		out.Result = ResultDropped
+		out.Processor = lastDrop.Processor
+		out.Cause = lastDrop.Cause
+		out.Condition = lastDrop.Condition
+		out.Policy = lastDrop.Policy
+		out.Detail = lastDrop.Detail
+	default:
+		out.Result = ResultPartial
+		out.Detail = "a destination exported this span and another destination dropped it"
+	}
+	return out
+}
+
+func inputSpanPruningProcessor(pipe *config.Pipeline) string {
+	if pipe == nil || pipe.Routing == nil {
+		return "span_pruning"
+	}
+	for _, id := range pipe.Routing.InputProcessors {
+		if config.ComponentType(id) == "span_pruning" {
+			return id
+		}
+	}
+	return "span_pruning"
+}
+
+func collapsedReceivingPipelines(span capture.Span, routing *config.Routing, routed *collector.Result) []string {
+	if routed == nil || routing == nil {
+		return nil
+	}
+	var names []string
+	for _, dest := range routing.Destinations {
+		if _, ok := receivedSummaryForCollapsed(span, pipelineExportedSpans(routed, dest.Name)); ok {
+			names = append(names, dest.Name)
+		}
+	}
+	return names
+}
+
+func receivedSummaryForCollapsed(span capture.Span, received []capture.Span) (capture.Span, bool) {
+	idx := matchingSummaryIndex(received, received, span)
+	if idx < 0 {
+		return capture.Span{}, false
+	}
+	return received[idx], true
 }
 
 func destSpanResult(full *collector.Result, destName string) *collector.Result {

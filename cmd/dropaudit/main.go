@@ -132,6 +132,8 @@ func runDemo(args []string) error {
 		{"Destination span_pruning aggregates two handler parents and their SELECT leaves", "span-pruning-route-parent-aggregation", ""},
 		{"Copy route keeps original SELECT ids on the destination that did not prune", "span-pruning-route-copy", ""},
 		{"Destination span_pruning fan-out names every exporter that exported the parent", "span-pruning-route-dest-fanout", ""},
+		{"Input span_pruning collapses similar SELECT leaves and keeps the parent", "span-pruning-route-input", ""},
+		{"Input span_pruning then a destination SELECT filter names the filter", "span-pruning-route-input-filter-select", ""},
 		{"Logs filter drops the health log", "logs-health-filter", ""},
 		{"Two identical health logs cannot be told apart", "logs-identical-health", ""},
 		{"Same health body with distinct span ids", "logs-distinct-span-ids", ""},
