@@ -111,6 +111,28 @@ func TestSpansFromExportKeepsDuplicateIdentities(t *testing.T) {
 	}
 }
 
+func TestLoadKeepsParentAndAttributes(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "capture.json")
+	body := `{"resourceSpans":[{"scopeSpans":[{"spans":[{"traceId":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","spanId":"0000000000000002","parentSpanId":"1111111111111111","name":"SELECT","attributes":[{"key":"db.statement","value":{"stringValue":"SELECT 1"}}]}]}]}]}`
+	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, spans, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(spans) != 1 {
+		t.Fatalf("got %d spans", len(spans))
+	}
+	if spans[0].ParentSpanID != "1111111111111111" {
+		t.Fatalf("parent span id = %q", spans[0].ParentSpanID)
+	}
+	if spans[0].Attributes["db.statement"] != "SELECT 1" {
+		t.Fatalf("attributes = %v", spans[0].Attributes)
+	}
+}
+
 func TestNormalizeBase64ID(t *testing.T) {
 	got, err := NormalizeID("ERERERERERE=")
 	if err != nil {

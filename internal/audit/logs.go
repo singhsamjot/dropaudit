@@ -8,13 +8,15 @@ import (
 )
 
 type conditionHit struct {
-	Component   string
-	Condition   string
-	SpanID      string
-	TraceID     string
-	Name        string
-	LogIdentity string
-	Match       bool
+	Component    string
+	Condition    string
+	SpanID       string
+	TraceID      string
+	ParentSpanID string
+	Name         string
+	Attributes   map[string]string
+	LogIdentity  string
+	Match        bool
 }
 
 type routeHit struct {
@@ -79,7 +81,12 @@ func scanLogs(logs string) logScan {
 				if span, ok := ctx["span"].(map[string]any); ok {
 					hit.SpanID, _ = capture.NormalizeID(stringField(span, "span_id"))
 					hit.TraceID, _ = capture.NormalizeID(stringField(span, "trace_id"))
+					hit.ParentSpanID, _ = capture.NormalizeID(stringField(span, "parent_span_id"))
+					if hit.ParentSpanID == "" {
+						hit.ParentSpanID, _ = capture.NormalizeID(stringField(span, "parentSpanId"))
+					}
 					hit.Name = stringField(span, "name")
+					hit.Attributes = capture.FlattenDebugMap(span["attributes"])
 				}
 				hit.LogIdentity = capture.IdentityFromDebug(ctx)
 			}
@@ -202,6 +209,7 @@ func matchingConditionForCollapsedSpan(scan logScan, component string, span capt
 		return ""
 	}
 	var named string
+	var fallback string
 	for _, hit := range scan.Conditions {
 		if hit.Component != component || !hit.Match {
 			continue
@@ -209,12 +217,39 @@ func matchingConditionForCollapsedSpan(scan logScan, component string, span capt
 		if hit.TraceID != "" && hit.TraceID != span.TraceID {
 			continue
 		}
-		if hit.Name == span.Name && hit.Condition != "" {
+		if hit.Name != span.Name || hit.Condition == "" {
+			continue
+		}
+		if fallback == "" {
+			fallback = hit.Condition
+		}
+		if collapsedConditionMatches(span, hit) {
 			named = hit.Condition
 			break
 		}
 	}
-	return named
+	if named != "" {
+		return named
+	}
+	return fallback
+}
+
+func collapsedConditionMatches(span capture.Span, hit conditionHit) bool {
+	if span.ParentSpanID != "" && hit.ParentSpanID != "" && span.ParentSpanID != hit.ParentSpanID {
+		return false
+	}
+	if len(span.Attributes) == 0 || len(hit.Attributes) == 0 {
+		return true
+	}
+	for key, value := range span.Attributes {
+		if strings.HasPrefix(key, "aggregation.") {
+			continue
+		}
+		if other, ok := hit.Attributes[key]; ok && other != value {
+			return false
+		}
+	}
+	return true
 }
 
 func matchingConditionForSpan(scan logScan, component string, span capture.Span) string {

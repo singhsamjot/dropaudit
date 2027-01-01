@@ -273,6 +273,11 @@ func attributesFromList(v any) map[string]string {
 	return out
 }
 
+// FlattenDebugMap reads attributes from a Collector debug TransformContext.
+func FlattenDebugMap(v any) map[string]string {
+	return flattenDebugMap(v)
+}
+
 func flattenDebugMap(v any) map[string]string {
 	out := map[string]string{}
 	m, _ := v.(map[string]any)
