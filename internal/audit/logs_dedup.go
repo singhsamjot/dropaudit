@@ -306,6 +306,12 @@ func rewrittenLogExportMatch(original, candidate capture.LogRecord) bool {
 	if key := logKeptPairKey(original); key != "" && key == logKeptPairKey(candidate) {
 		return true
 	}
+	if key := logCoarseKeptPairKey(original); key != "" && key == logCoarseKeptPairKey(candidate) {
+		return true
+	}
+	if key := logCoarserKeptPairKey(original); key != "" && key == logCoarserKeptPairKey(candidate) {
+		return true
+	}
 	return false
 }
 

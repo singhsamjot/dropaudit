@@ -136,8 +136,10 @@ func recordWithIdentity(records []capture.LogRecord, identity string, n int) cap
 // span id, pairing uses fields the capture still carries when those can be
 // told apart. When a processor rewrites body, time, and attributes, pairing
 // uses remaining fields those records still carry when those can be told
-// apart. Identical leftovers can stay a group. The command does not invent
-// a log identity.
+// apart. When a processor rewrites body, time, attributes, and resource,
+// or those fields and observed time, pairing uses remaining fields those
+// records still carry when those can be told apart. Identical leftovers
+// can stay a group. The command does not invent a log identity.
 func pairRewritten(gone, born []capture.LogRecord) (map[int]int, bool) {
 	pairs := map[int]int{}
 	if len(gone) == 0 || len(born) == 0 {
@@ -153,10 +155,12 @@ func pairRewritten(gone, born []capture.LogRecord) (map[int]int, bool) {
 	pairUniquePartial(gone, born, usedGone, usedBorn, pairs, logRemainingPairKey)
 	pairUniquePartial(gone, born, usedGone, usedBorn, pairs, logAttributesPairKey)
 	pairUniquePartial(gone, born, usedGone, usedBorn, pairs, logResourcePairKey)
+	pairUniquePartial(gone, born, usedGone, usedBorn, pairs, logCoarserKeptPairKey)
 	pairRemainingLogGroups(gone, born, usedGone, usedBorn, pairs)
 	pairRemainingKeptGroups(gone, born, usedGone, usedBorn, pairs)
 	pairRemainingRemainingGroups(gone, born, usedGone, usedBorn, pairs)
 	pairRemainingCoarseGroups(gone, born, usedGone, usedBorn, pairs)
+	pairRemainingCoarserGroups(gone, born, usedGone, usedBorn, pairs)
 
 	remainGone := unusedLogIndexes(usedGone)
 	remainBorn := unusedLogIndexes(usedBorn)
@@ -283,6 +287,25 @@ func logCoarseKeptPairKey(record capture.LogRecord) string {
 	}, "\x00")
 }
 
+// logCoarserKeptPairKey is the fields a body, time, attribute, resource,
+// and observed-time rewrite can leave in place. Empty kept fields are not
+// a pairing key. The command does not invent a log identity.
+func logCoarserKeptPairKey(record capture.LogRecord) string {
+	if record.SpanID == "" && record.TraceID == "" && record.SeverityNumber == "" && record.SeverityText == "" && record.Flags == "" && record.EventName == "" && record.ScopeName == "" && record.ScopeVersion == "" {
+		return ""
+	}
+	return strings.Join([]string{
+		record.SpanID,
+		record.TraceID,
+		record.SeverityNumber,
+		record.SeverityText,
+		record.Flags,
+		record.EventName,
+		record.ScopeName,
+		record.ScopeVersion,
+	}, "\x00")
+}
+
 func logRewriteGroupKey(record capture.LogRecord) string {
 	return record.Body + "\x00" + record.TimeUnixNano + "\x00" + record.SpanID + "\x00" + record.TraceID
 }
@@ -335,6 +358,10 @@ func pairRemainingRemainingGroups(gone, born []capture.LogRecord, usedGone, used
 
 func pairRemainingCoarseGroups(gone, born []capture.LogRecord, usedGone, usedBorn []bool, pairs map[int]int) {
 	pairRemainingGroupsByKey(gone, born, usedGone, usedBorn, pairs, logCoarseKeptPairKey)
+}
+
+func pairRemainingCoarserGroups(gone, born []capture.LogRecord, usedGone, usedBorn []bool, pairs map[int]int) {
+	pairRemainingGroupsByKey(gone, born, usedGone, usedBorn, pairs, logCoarserKeptPairKey)
 }
 
 func pairRemainingGroupsByKey(gone, born []capture.LogRecord, usedGone, usedBorn []bool, pairs map[int]int, key func(capture.LogRecord) string) {

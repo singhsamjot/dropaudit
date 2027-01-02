@@ -1066,6 +1066,116 @@ func TestDestinationBodyTimeAndRouteRewriteIsNotADrop(t *testing.T) {
 	}
 }
 
+func TestBodyTimeRouteAndResourceRewriteIsNotADrop(t *testing.T) {
+	report := runFixture(t, "logs-body-time-route-resource-rewrite", nil)
+	if len(report.Logs) != 3 {
+		t.Fatalf("logs = %+v", report.Logs)
+	}
+	for _, body := range []string{"health check", "cart ok", "payment failed"} {
+		record := logByBody(report, body)
+		if record.Result != ResultRewritten {
+			t.Fatalf("%s = %+v", body, record)
+		}
+		if record.Result == ResultDropped {
+			t.Fatal("rewritten log was reported as dropped")
+		}
+		if record.Processor != "transform/all" {
+			t.Fatalf("%s rewrite processor = %q", body, record.Processor)
+		}
+		if record.Indistinguishable {
+			t.Fatalf("%s was reported as indistinguishable: %+v", body, record)
+		}
+		if record.SpanID != "" {
+			t.Fatalf("invented span id %q", record.SpanID)
+		}
+		if !strings.Contains(record.Detail, "body=rewritten") || !strings.Contains(record.Detail, "time=") || !strings.Contains(record.Detail, "attributes=http.route=/rewritten") || !strings.Contains(record.Detail, "resource=service.name=rewritten") {
+			t.Fatalf("%s rewritten fields = %q", body, record.Detail)
+		}
+	}
+}
+
+func TestBodyTimeRouteAndResourceRewriteThenFilterNamesTheFilter(t *testing.T) {
+	report := runFixture(t, "logs-body-time-route-resource-rewrite-filter", nil)
+	health := logByBody(report, "health check")
+	if health.Result != ResultRewritten || health.Processor != "transform/all" {
+		t.Fatalf("health log = %+v", health)
+	}
+	pay := logByBody(report, "payment failed")
+	if pay.Result != ResultRewritten || pay.Processor != "transform/all" {
+		t.Fatalf("payment log = %+v", pay)
+	}
+	cart := logByBody(report, "cart ok")
+	if cart.Result != ResultDropped {
+		t.Fatalf("cart log = %+v", cart)
+	}
+	if cart.Processor != "filter/cart" {
+		t.Fatalf("cart processor = %q", cart.Processor)
+	}
+	if cart.Processor == "transform/all" {
+		t.Fatal("rewrite-then-filter drop named the rewriting processor")
+	}
+	if cart.Condition != `time_unix_nano == 1700000000000100001` {
+		t.Fatalf("cart condition = %q", cart.Condition)
+	}
+}
+
+func TestDestinationBodyTimeRouteAndResourceRewriteIsNotADrop(t *testing.T) {
+	report := runFixture(t, "logs-route-dest-body-time-route-resource-rewrite", nil)
+	if len(report.Logs) != 3 {
+		t.Fatalf("logs = %+v", report.Logs)
+	}
+	for _, body := range []string{"health check", "cart ok", "payment failed"} {
+		record := logByBody(report, body)
+		if record.Result != ResultRewritten {
+			t.Fatalf("%s = %+v", body, record)
+		}
+		if record.Result == ResultDropped {
+			t.Fatal("destination rewritten log was reported as dropped")
+		}
+		if record.Processor != "transform/all" {
+			t.Fatalf("%s rewrite processor = %q", body, record.Processor)
+		}
+		if record.Indistinguishable {
+			t.Fatalf("%s was reported as indistinguishable: %+v", body, record)
+		}
+		if !strings.Contains(record.Detail, "body=rewritten") || !strings.Contains(record.Detail, "time=") {
+			t.Fatalf("%s rewritten fields = %q", body, record.Detail)
+		}
+		dest := destLogByName(record, "logs/app")
+		if dest.Result != ResultRewritten || dest.Processor != "transform/all" {
+			t.Fatalf("%s destination = %+v", body, record.Destinations)
+		}
+	}
+}
+
+func TestBodyTimeRouteAndObservedTimeRewriteIsNotADrop(t *testing.T) {
+	report := runFixture(t, "logs-body-time-route-observed-rewrite", nil)
+	if len(report.Logs) != 3 {
+		t.Fatalf("logs = %+v", report.Logs)
+	}
+	for _, body := range []string{"health check", "cart ok", "payment failed"} {
+		record := logByBody(report, body)
+		if record.Result != ResultRewritten {
+			t.Fatalf("%s = %+v", body, record)
+		}
+		if record.Result == ResultDropped {
+			t.Fatal("rewritten log was reported as dropped")
+		}
+		if record.Processor != "transform/all" {
+			t.Fatalf("%s rewrite processor = %q", body, record.Processor)
+		}
+		if record.Indistinguishable {
+			t.Fatalf("%s was reported as indistinguishable: %+v", body, record)
+		}
+		if record.SpanID != "" {
+			t.Fatalf("invented span id %q", record.SpanID)
+		}
+		if !strings.Contains(record.Detail, "body=rewritten") || !strings.Contains(record.Detail, "time=") || !strings.Contains(record.Detail, "observed=") || !strings.Contains(record.Detail, "attributes=http.route=/rewritten") {
+			t.Fatalf("%s rewritten fields = %q", body, record.Detail)
+		}
+	}
+}
+
 func TestDistinctSpanIDRewriteIsNotADrop(t *testing.T) {
 	report := runFixture(t, "logs-distinct-span-id-rewrite", nil)
 	if len(report.Logs) != 3 {
@@ -2069,6 +2179,66 @@ func TestPinnedCollectorLogsFilterAndIdentity(t *testing.T) {
 	}
 	if filterTimes["1700000000000000001"] != 1 || filterTimes["1700000000000200001"] != 1 || filterTimes["1700000000000100001"] != 0 {
 		t.Fatalf("body-time-route rewrite-then-filter times = %v", filterTimes)
+	}
+
+	resourceRewrite := replayPinnedLogs(t, bin.Path, filepath.Join("..", "..", "fixtures", "logs-body-time-route-resource-rewrite", "collector.yaml"), filepath.Join("..", "..", "fixtures", "logs-body-time-route-resource-rewrite", "capture.json"))
+	if resourceRewrite.Status != 200 {
+		t.Fatalf("body-time-route-resource rewrite status %d", resourceRewrite.Status)
+	}
+	if logBodies(resourceRewrite.Exported)["rewritten"] != 3 {
+		t.Fatalf("body-time-route-resource rewrite export = %v", logBodies(resourceRewrite.Exported))
+	}
+	resourceTimes := map[string]int{}
+	for _, record := range resourceRewrite.Exported {
+		resourceTimes[record.TimeUnixNano]++
+		if record.Body != "rewritten" {
+			t.Fatalf("body-time-route-resource rewrite kept body %q", record.Body)
+		}
+		if record.Attributes["http.route"] != "/rewritten" {
+			t.Fatalf("body-time-route-resource rewrite kept route %q", record.Attributes["http.route"])
+		}
+		if record.ResourceAttributes["service.name"] != "rewritten" {
+			t.Fatalf("body-time-route-resource rewrite kept resource %q", record.ResourceAttributes["service.name"])
+		}
+	}
+	if resourceTimes["1700000000000000001"] != 1 || resourceTimes["1700000000000100001"] != 1 || resourceTimes["1700000000000200001"] != 1 {
+		t.Fatalf("body-time-route-resource rewrite times = %v", resourceTimes)
+	}
+
+	resourceRewriteFilter := replayPinnedLogs(t, bin.Path, filepath.Join("..", "..", "fixtures", "logs-body-time-route-resource-rewrite-filter", "collector.yaml"), filepath.Join("..", "..", "fixtures", "logs-body-time-route-resource-rewrite-filter", "capture.json"))
+	if logBodies(resourceRewriteFilter.Exported)["rewritten"] != 2 {
+		t.Fatalf("body-time-route-resource rewrite-then-filter export = %v", logBodies(resourceRewriteFilter.Exported))
+	}
+	resourceFilterTimes := map[string]int{}
+	for _, record := range resourceRewriteFilter.Exported {
+		resourceFilterTimes[record.TimeUnixNano]++
+	}
+	if resourceFilterTimes["1700000000000000001"] != 1 || resourceFilterTimes["1700000000000200001"] != 1 || resourceFilterTimes["1700000000000100001"] != 0 {
+		t.Fatalf("body-time-route-resource rewrite-then-filter times = %v", resourceFilterTimes)
+	}
+
+	observedRewrite := replayPinnedLogs(t, bin.Path, filepath.Join("..", "..", "fixtures", "logs-body-time-route-observed-rewrite", "collector.yaml"), filepath.Join("..", "..", "fixtures", "logs-body-time-route-observed-rewrite", "capture.json"))
+	if observedRewrite.Status != 200 {
+		t.Fatalf("body-time-route-observed rewrite status %d", observedRewrite.Status)
+	}
+	if logBodies(observedRewrite.Exported)["rewritten"] != 3 {
+		t.Fatalf("body-time-route-observed rewrite export = %v", logBodies(observedRewrite.Exported))
+	}
+	observedTimes := map[string]int{}
+	for _, record := range observedRewrite.Exported {
+		observedTimes[record.TimeUnixNano]++
+		if record.Body != "rewritten" {
+			t.Fatalf("body-time-route-observed rewrite kept body %q", record.Body)
+		}
+		if record.Attributes["http.route"] != "/rewritten" {
+			t.Fatalf("body-time-route-observed rewrite kept route %q", record.Attributes["http.route"])
+		}
+		if record.ObservedTimeUnixNano != "1" {
+			t.Fatalf("body-time-route-observed rewrite kept observed time %q", record.ObservedTimeUnixNano)
+		}
+	}
+	if observedTimes["1700000000000000001"] != 1 || observedTimes["1700000000000100001"] != 1 || observedTimes["1700000000000200001"] != 1 {
+		t.Fatalf("body-time-route-observed rewrite times = %v", observedTimes)
 	}
 
 	spanRewrite := replayPinnedLogs(t, bin.Path, filepath.Join("..", "..", "fixtures", "logs-distinct-span-id-rewrite", "collector.yaml"), filepath.Join("..", "..", "fixtures", "logs-distinct-span-id-rewrite", "capture.json"))

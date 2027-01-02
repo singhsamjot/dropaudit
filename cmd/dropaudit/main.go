@@ -178,6 +178,10 @@ func runDemo(args []string) error {
 		{"Body, time, and route rewrite is reported from the export", "logs-body-time-route-rewrite", ""},
 		{"Body, time, and route rewrite then a cart filter names the filter", "logs-body-time-route-rewrite-filter", ""},
 		{"Destination body, time, and route rewrite is reported from that export", "logs-route-dest-body-time-route-rewrite", ""},
+		{"Body, time, route, and resource rewrite is reported from the export", "logs-body-time-route-resource-rewrite", ""},
+		{"Body, time, route, and resource rewrite then a cart filter names the filter", "logs-body-time-route-resource-rewrite-filter", ""},
+		{"Destination body, time, route, and resource rewrite is reported from that export", "logs-route-dest-body-time-route-resource-rewrite", ""},
+		{"Body, time, route, and observed time rewrite is reported from the export", "logs-body-time-route-observed-rewrite", ""},
 	}
 	for _, c := range cases {
 		fmt.Printf("== %s ==\n", c.title)
