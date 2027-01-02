@@ -984,6 +984,117 @@ func TestDestinationBodyAndTimeRewriteIsNotADrop(t *testing.T) {
 	}
 }
 
+func TestDistinctSpanIDRewriteIsNotADrop(t *testing.T) {
+	report := runFixture(t, "logs-distinct-span-id-rewrite", nil)
+	if len(report.Logs) != 3 {
+		t.Fatalf("logs = %+v", report.Logs)
+	}
+	rewrittenSpans := map[string]bool{}
+	for _, spanID := range []string{"1111111111111111", "2222222222222222"} {
+		record := logBySpan(report, spanID)
+		if record.Result != ResultRewritten {
+			t.Fatalf("health log %s = %+v", spanID, record)
+		}
+		if record.Result == ResultDropped {
+			t.Fatal("rewritten health log was reported as dropped")
+		}
+		if record.Processor != "transform/span" {
+			t.Fatalf("health rewrite processor = %q", record.Processor)
+		}
+		if record.Indistinguishable {
+			t.Fatalf("distinct rewritten span id was reported as indistinguishable: %+v", record)
+		}
+		if !strings.Contains(record.Detail, "span=") {
+			t.Fatalf("rewritten fields = %q", record.Detail)
+		}
+		if strings.Contains(record.Detail, "span=bbbbbbbbbbbbbbbb") {
+			rewrittenSpans["bbbbbbbbbbbbbbbb"] = true
+		}
+		if strings.Contains(record.Detail, "span=cccccccccccccccc") {
+			rewrittenSpans["cccccccccccccccc"] = true
+		}
+	}
+	if !rewrittenSpans["bbbbbbbbbbbbbbbb"] || !rewrittenSpans["cccccccccccccccc"] {
+		t.Fatalf("rewritten span ids = %v logs=%+v", rewrittenSpans, report.Logs)
+	}
+	cart := logByBody(report, "cart ok")
+	if cart.Result != ResultExported {
+		t.Fatalf("cart log = %+v", cart)
+	}
+	if cart.SpanID != "" {
+		t.Fatalf("invented span id %q", cart.SpanID)
+	}
+}
+
+func TestDistinctSpanIDRewriteThenFilterNamesTheFilter(t *testing.T) {
+	report := runFixture(t, "logs-distinct-span-id-rewrite-filter", nil)
+	for _, spanID := range []string{"1111111111111111", "2222222222222222"} {
+		record := logBySpan(report, spanID)
+		if record.Result != ResultRewritten || record.Processor != "transform/span" {
+			t.Fatalf("health log %s = %+v", spanID, record)
+		}
+		if record.Processor == "filter/cart" {
+			t.Fatal("exported rewritten health log was named as the cart filter")
+		}
+	}
+	cart := logByBody(report, "cart ok")
+	if cart.Result != ResultDropped {
+		t.Fatalf("cart log = %+v", cart)
+	}
+	if cart.Processor != "filter/cart" {
+		t.Fatalf("cart processor = %q", cart.Processor)
+	}
+	if cart.Processor == "transform/span" {
+		t.Fatal("rewrite-then-filter drop named the rewriting processor")
+	}
+	if cart.Condition != `body == "cart ok"` {
+		t.Fatalf("cart condition = %q", cart.Condition)
+	}
+}
+
+func TestDestinationDistinctSpanIDRewriteIsNotADrop(t *testing.T) {
+	report := runFixture(t, "logs-route-dest-span-rewrite", nil)
+	if len(report.Logs) != 3 {
+		t.Fatalf("logs = %+v", report.Logs)
+	}
+	rewrittenSpans := map[string]bool{}
+	for _, spanID := range []string{"1111111111111111", "2222222222222222"} {
+		record := logBySpan(report, spanID)
+		if record.Result != ResultRewritten {
+			t.Fatalf("health log %s = %+v", spanID, record)
+		}
+		if record.Result == ResultDropped {
+			t.Fatal("destination rewritten health log was reported as dropped")
+		}
+		if record.Processor != "transform/span" {
+			t.Fatalf("health rewrite processor = %q", record.Processor)
+		}
+		if record.Indistinguishable {
+			t.Fatalf("distinct rewritten span id was reported as indistinguishable: %+v", record)
+		}
+		if strings.Contains(record.Detail, "span=bbbbbbbbbbbbbbbb") {
+			rewrittenSpans["bbbbbbbbbbbbbbbb"] = true
+		}
+		if strings.Contains(record.Detail, "span=cccccccccccccccc") {
+			rewrittenSpans["cccccccccccccccc"] = true
+		}
+		dest := destLogByName(record, "logs/app")
+		if dest.Result != ResultRewritten || dest.Processor != "transform/span" {
+			t.Fatalf("health destination = %+v", record.Destinations)
+		}
+	}
+	if !rewrittenSpans["bbbbbbbbbbbbbbbb"] || !rewrittenSpans["cccccccccccccccc"] {
+		t.Fatalf("rewritten span ids = %v logs=%+v", rewrittenSpans, report.Logs)
+	}
+	cart := logByBody(report, "cart ok")
+	if cart.Result != ResultExported {
+		t.Fatalf("cart log = %+v", cart)
+	}
+	if destLogByName(cart, "logs/app").Result != ResultExported {
+		t.Fatalf("cart destination = %+v", cart.Destinations)
+	}
+}
+
 func TestIdenticalRewrittenLogsCannotBeToldApart(t *testing.T) {
 	bin := requireCollector(t)
 	dir := t.TempDir()
@@ -1708,6 +1819,23 @@ func TestPinnedCollectorLogsRouting(t *testing.T) {
 		t.Fatalf("destination body-and-time rewrite routes = %v", destRoutes)
 	}
 
+	destSpan := replayPinnedLogsRouting(t, bin.Path, filepath.Join("..", "..", "fixtures", "logs-route-dest-span-rewrite", "collector.yaml"), filepath.Join("..", "..", "fixtures", "logs-route-dest-span-rewrite", "capture.json"))
+	if destSpan.Status != 200 {
+		t.Fatalf("destination span rewrite status %d", destSpan.Status)
+	}
+	if logBodies(destSpan.Exports["logs/app"])["health check"] != 2 || logBodies(destSpan.Exports["logs/app"])["cart ok"] != 1 {
+		t.Fatalf("destination span rewrite export = %v", logBodies(destSpan.Exports["logs/app"]))
+	}
+	destSpans := map[string]int{}
+	for _, record := range destSpan.Exports["logs/app"] {
+		if record.Body == "health check" {
+			destSpans[record.SpanID]++
+		}
+	}
+	if destSpans["bbbbbbbbbbbbbbbb"] != 1 || destSpans["cccccccccccccccc"] != 1 || destSpans["1111111111111111"] != 0 || destSpans["2222222222222222"] != 0 {
+		t.Fatalf("destination span rewrite spans = %v", destSpans)
+	}
+
 	attrs := replayPinnedLogsRouting(t, bin.Path, filepath.Join("..", "..", "fixtures", "logs-attributes-route", "collector.yaml"), filepath.Join("..", "..", "fixtures", "logs-attributes-route", "capture.json"))
 	if attrs.Status != 200 {
 		t.Fatalf("attributes route status %d", attrs.Status)
@@ -1826,6 +1954,35 @@ func TestPinnedCollectorLogsFilterAndIdentity(t *testing.T) {
 	}
 	if filterRoutes["/health"] != 1 || filterRoutes["/pay"] != 1 || filterRoutes["/cart"] != 0 {
 		t.Fatalf("body-and-time rewrite-then-filter routes = %v", filterRoutes)
+	}
+
+	spanRewrite := replayPinnedLogs(t, bin.Path, filepath.Join("..", "..", "fixtures", "logs-distinct-span-id-rewrite", "collector.yaml"), filepath.Join("..", "..", "fixtures", "logs-distinct-span-id-rewrite", "capture.json"))
+	if spanRewrite.Status != 200 {
+		t.Fatalf("span rewrite status %d", spanRewrite.Status)
+	}
+	if logBodies(spanRewrite.Exported)["health check"] != 2 || logBodies(spanRewrite.Exported)["cart ok"] != 1 {
+		t.Fatalf("span rewrite export = %v", logBodies(spanRewrite.Exported))
+	}
+	spanIDs := map[string]int{}
+	for _, record := range spanRewrite.Exported {
+		if record.Body == "health check" {
+			spanIDs[record.SpanID]++
+		}
+	}
+	if spanIDs["bbbbbbbbbbbbbbbb"] != 1 || spanIDs["cccccccccccccccc"] != 1 || spanIDs["1111111111111111"] != 0 || spanIDs["2222222222222222"] != 0 {
+		t.Fatalf("span rewrite spans = %v", spanIDs)
+	}
+
+	spanRewriteFilter := replayPinnedLogs(t, bin.Path, filepath.Join("..", "..", "fixtures", "logs-distinct-span-id-rewrite-filter", "collector.yaml"), filepath.Join("..", "..", "fixtures", "logs-distinct-span-id-rewrite-filter", "capture.json"))
+	if logBodies(spanRewriteFilter.Exported)["health check"] != 2 || logBodies(spanRewriteFilter.Exported)["cart ok"] != 0 {
+		t.Fatalf("span rewrite-then-filter export = %v", logBodies(spanRewriteFilter.Exported))
+	}
+	filterSpans := map[string]int{}
+	for _, record := range spanRewriteFilter.Exported {
+		filterSpans[record.SpanID]++
+	}
+	if filterSpans["bbbbbbbbbbbbbbbb"] != 1 || filterSpans["cccccccccccccccc"] != 1 {
+		t.Fatalf("span rewrite-then-filter spans = %v", filterSpans)
 	}
 
 	prefix := replayPinnedLogsPrefix(t, bin.Path, 0)
