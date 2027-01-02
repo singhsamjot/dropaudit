@@ -131,8 +131,9 @@ func recordWithIdentity(records []capture.LogRecord, identity string, n int) cap
 // pairRewritten pairs capture records whose identity left a prefix export
 // with leftover records that prefix wrote. Pairing prefers a span id when
 // both records carry one, then body and time when those can be told apart.
-// Identical leftovers can stay a group. The command does not invent a log
-// identity.
+// When a processor rewrites body and time, pairing uses fields the capture
+// still carries when those can be told apart. Identical leftovers can stay a
+// group. The command does not invent a log identity.
 func pairRewritten(gone, born []capture.LogRecord) (map[int]int, bool) {
 	pairs := map[int]int{}
 	if len(gone) == 0 || len(born) == 0 {
@@ -144,7 +145,9 @@ func pairRewritten(gone, born []capture.LogRecord) (map[int]int, bool) {
 	pairUniquePartial(gone, born, usedGone, usedBorn, pairs, logBodyTimePairKey)
 	pairUniquePartial(gone, born, usedGone, usedBorn, pairs, logTimePairKey)
 	pairUniquePartial(gone, born, usedGone, usedBorn, pairs, logBodyPairKey)
+	pairUniquePartial(gone, born, usedGone, usedBorn, pairs, logKeptPairKey)
 	pairRemainingLogGroups(gone, born, usedGone, usedBorn, pairs)
+	pairRemainingKeptGroups(gone, born, usedGone, usedBorn, pairs)
 
 	remainGone := unusedLogIndexes(usedGone)
 	remainBorn := unusedLogIndexes(usedBorn)
@@ -186,6 +189,30 @@ func logBodyPairKey(record capture.LogRecord) string {
 	return record.Body
 }
 
+// logKeptPairKey is the fields a body-and-time rewrite can leave in place.
+// Empty kept fields are not a pairing key. The command does not invent a
+// log identity.
+func logKeptPairKey(record capture.LogRecord) string {
+	attrs := canonicalAttrs(record.Attributes)
+	resource := canonicalAttrs(record.ResourceAttributes)
+	if record.SpanID == "" && record.TraceID == "" && record.ObservedTimeUnixNano == "" && record.SeverityNumber == "" && record.SeverityText == "" && record.Flags == "" && record.EventName == "" && record.ScopeName == "" && record.ScopeVersion == "" && attrs == "" && resource == "" {
+		return ""
+	}
+	return strings.Join([]string{
+		record.SpanID,
+		record.TraceID,
+		record.ObservedTimeUnixNano,
+		record.SeverityNumber,
+		record.SeverityText,
+		record.Flags,
+		record.EventName,
+		record.ScopeName,
+		record.ScopeVersion,
+		attrs,
+		resource,
+	}, "\x00")
+}
+
 func logRewriteGroupKey(record capture.LogRecord) string {
 	return record.Body + "\x00" + record.TimeUnixNano + "\x00" + record.SpanID + "\x00" + record.TraceID
 }
@@ -225,20 +252,34 @@ func pairUniquePartial(gone, born []capture.LogRecord, usedGone, usedBorn []bool
 }
 
 func pairRemainingLogGroups(gone, born []capture.LogRecord, usedGone, usedBorn []bool, pairs map[int]int) {
+	pairRemainingGroupsByKey(gone, born, usedGone, usedBorn, pairs, logRewriteGroupKey)
+}
+
+func pairRemainingKeptGroups(gone, born []capture.LogRecord, usedGone, usedBorn []bool, pairs map[int]int) {
+	pairRemainingGroupsByKey(gone, born, usedGone, usedBorn, pairs, logKeptPairKey)
+}
+
+func pairRemainingGroupsByKey(gone, born []capture.LogRecord, usedGone, usedBorn []bool, pairs map[int]int, key func(capture.LogRecord) string) {
 	goneGroups := map[string][]int{}
 	bornGroups := map[string][]int{}
 	for i, record := range gone {
 		if usedGone[i] {
 			continue
 		}
-		k := logRewriteGroupKey(record)
+		k := key(record)
+		if k == "" {
+			continue
+		}
 		goneGroups[k] = append(goneGroups[k], i)
 	}
 	for i, record := range born {
 		if usedBorn[i] {
 			continue
 		}
-		k := logRewriteGroupKey(record)
+		k := key(record)
+		if k == "" {
+			continue
+		}
 		bornGroups[k] = append(bornGroups[k], i)
 	}
 	for k, gis := range goneGroups {

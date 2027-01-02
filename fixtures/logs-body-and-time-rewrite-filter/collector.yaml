@@ -1,0 +1,30 @@
+receivers:
+  otlp:
+    protocols:
+      http:
+        endpoint: 127.0.0.1:4318
+
+processors:
+  transform/all:
+    error_mode: ignore
+    log_statements:
+      - context: log
+        statements:
+          - set(body, "rewritten")
+          - set(time_unix_nano, time_unix_nano + 1)
+  filter/cart:
+    error_mode: ignore
+    logs:
+      log_record:
+        - 'attributes["http.route"] == "/cart"'
+
+exporters:
+  debug:
+    verbosity: basic
+
+service:
+  pipelines:
+    logs:
+      receivers: [otlp]
+      processors: [transform/all, filter/cart]
+      exporters: [debug]

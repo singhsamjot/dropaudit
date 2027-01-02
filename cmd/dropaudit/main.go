@@ -169,6 +169,9 @@ func runDemo(args []string) error {
 		{"groupbyattrs rewrite then a health filter names the filter", "logs-identical-groupbyattrs-filter", ""},
 		{"Resource rewrite of identical logs is reported from the export", "logs-identical-resource", ""},
 		{"Resource rewrite then a health filter names the filter", "logs-identical-resource-filter", ""},
+		{"Body and time rewrite is reported from the export", "logs-body-and-time-rewrite", ""},
+		{"Body and time rewrite then a cart filter names the filter", "logs-body-and-time-rewrite-filter", ""},
+		{"Destination body and time rewrite is reported from that export", "logs-route-dest-body-and-time-rewrite", ""},
 	}
 	for _, c := range cases {
 		fmt.Printf("== %s ==\n", c.title)
