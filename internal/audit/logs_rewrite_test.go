@@ -128,6 +128,86 @@ func TestPairRewrittenDoesNotInventAnIDWhenBodyAndTimeChange(t *testing.T) {
 	}
 }
 
+func TestPairRewrittenUsesFieldsTheCaptureStillCarriesWhenSpanIDChanges(t *testing.T) {
+	gone := []capture.LogRecord{
+		{Body: "health check", TimeUnixNano: "1", SpanID: "1111111111111111", TraceID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", Identity: "health-a", Attributes: map[string]string{"http.route": "/health"}},
+		{Body: "health check", TimeUnixNano: "1", SpanID: "2222222222222222", TraceID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", Identity: "health-b", Attributes: map[string]string{"http.route": "/health"}},
+		{Body: "cart ok", TimeUnixNano: "2", Identity: "cart", Attributes: map[string]string{"http.route": "/cart"}},
+	}
+	born := []capture.LogRecord{
+		{Body: "health check", TimeUnixNano: "1", SpanID: "bbbbbbbbbbbbbbbb", TraceID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", Identity: "health-a-rewritten", Attributes: map[string]string{"http.route": "/health"}},
+		{Body: "health check", TimeUnixNano: "1", SpanID: "cccccccccccccccc", TraceID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", Identity: "health-b-rewritten", Attributes: map[string]string{"http.route": "/health"}},
+		{Body: "cart ok", TimeUnixNano: "2", Identity: "cart"},
+	}
+	pairs, ambiguous := pairRewritten(gone, born)
+	if ambiguous {
+		t.Fatal("remaining fields should pair rewritten logs whose span ids changed")
+	}
+	if pairs[2] != 2 {
+		t.Fatalf("cart pair = %v", pairs)
+	}
+	if _, ok := pairs[0]; !ok {
+		t.Fatalf("health records were not kept as a remaining-field group: %v", pairs)
+	}
+	if _, ok := pairs[1]; !ok {
+		t.Fatalf("health records were not kept as a remaining-field group: %v", pairs)
+	}
+	if born[pairs[0]].SpanID == "1111111111111111" || born[pairs[1]].SpanID == "2222222222222222" {
+		t.Fatalf("rewritten span ids were not used: %v", pairs)
+	}
+}
+
+func TestPairRewrittenDoesNotInventAnIDWhenSpanIDChanges(t *testing.T) {
+	gone := []capture.LogRecord{
+		{Body: "west-1", TimeUnixNano: "1", SpanID: "1111111111111111", Identity: "west"},
+		{Body: "no-region", TimeUnixNano: "2", SpanID: "2222222222222222", Identity: "none"},
+	}
+	born := []capture.LogRecord{
+		{Body: "changed-a", TimeUnixNano: "9", SpanID: "bbbbbbbbbbbbbbbb", Identity: "a"},
+		{Body: "changed-b", TimeUnixNano: "8", SpanID: "cccccccccccccccc", Identity: "b"},
+	}
+	pairs, ambiguous := pairRewritten(gone, born)
+	if !ambiguous {
+		t.Fatalf("records with no remaining fields were paired: %v", pairs)
+	}
+	if len(pairs) != 0 {
+		t.Fatalf("invented pairs = %v", pairs)
+	}
+}
+
+func TestFollowLogFatesNamesAFilterAfterASpanIDRewrite(t *testing.T) {
+	records := []capture.LogRecord{
+		{Body: "health check", TimeUnixNano: "1", SpanID: "1111111111111111", Identity: "health-a", Attributes: map[string]string{"http.route": "/health"}},
+		{Body: "health check", TimeUnixNano: "1", SpanID: "2222222222222222", Identity: "health-b", Attributes: map[string]string{"http.route": "/health"}},
+		{Body: "cart ok", TimeUnixNano: "2", Identity: "cart", Attributes: map[string]string{"http.route": "/cart"}},
+	}
+	prefixes := [][]capture.LogRecord{
+		records,
+		{
+			{Body: "health check", TimeUnixNano: "1", SpanID: "bbbbbbbbbbbbbbbb", Identity: "health-a-rewritten", Attributes: map[string]string{"http.route": "/health"}},
+			{Body: "health check", TimeUnixNano: "1", SpanID: "cccccccccccccccc", Identity: "health-b-rewritten", Attributes: map[string]string{"http.route": "/health"}},
+			{Body: "cart ok", TimeUnixNano: "2", Identity: "cart", Attributes: map[string]string{"http.route": "/cart"}},
+		},
+		{
+			{Body: "health check", TimeUnixNano: "1", SpanID: "bbbbbbbbbbbbbbbb", Identity: "health-a-rewritten", Attributes: map[string]string{"http.route": "/health"}},
+			{Body: "health check", TimeUnixNano: "1", SpanID: "cccccccccccccccc", Identity: "health-b-rewritten", Attributes: map[string]string{"http.route": "/health"}},
+		},
+	}
+	fates := followLogFates(records, prefixes, []string{"transform/span", "filter/cart"})
+	if fates[2].DropProcessor != "filter/cart" {
+		t.Fatalf("cart drop processor = %q", fates[2].DropProcessor)
+	}
+	if fates[0].DropProcessor != "" || fates[1].DropProcessor != "" {
+		t.Fatalf("health fates = %+v %+v", fates[0], fates[1])
+	}
+	if fates[0].Current.SpanID != "bbbbbbbbbbbbbbbb" && fates[0].Current.SpanID != "cccccccccccccccc" {
+		t.Fatalf("rewritten health span = %q", fates[0].Current.SpanID)
+	}
+	if fates[1].Current.SpanID != "bbbbbbbbbbbbbbbb" && fates[1].Current.SpanID != "cccccccccccccccc" {
+		t.Fatalf("rewritten health span = %q", fates[1].Current.SpanID)
+	}
+}
+
 func TestFollowLogFatesNamesAFilterAfterABodyAndTimeRewrite(t *testing.T) {
 	records := []capture.LogRecord{
 		{Body: "health check", TimeUnixNano: "1", Identity: "health", Attributes: map[string]string{"http.route": "/health"}, ResourceAttributes: map[string]string{"service.name": "checkout"}, ScopeName: "dropaudit.fixture"},
