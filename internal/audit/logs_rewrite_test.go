@@ -128,6 +128,72 @@ func TestPairRewrittenDoesNotInventAnIDWhenBodyAndTimeChange(t *testing.T) {
 	}
 }
 
+func TestPairRewrittenUsesRemainingFieldsWhenBodyTimeAndRouteChange(t *testing.T) {
+	gone := []capture.LogRecord{
+		{Body: "health check", TimeUnixNano: "1", Identity: "health", Attributes: map[string]string{"http.route": "/health"}, ResourceAttributes: map[string]string{"service.name": "checkout"}, ScopeName: "dropaudit.fixture"},
+		{Body: "cart ok", TimeUnixNano: "2", Identity: "cart", Attributes: map[string]string{"http.route": "/cart"}, ResourceAttributes: map[string]string{"service.name": "checkout"}, ScopeName: "dropaudit.fixture"},
+		{Body: "payment failed", TimeUnixNano: "3", Identity: "pay", Attributes: map[string]string{"http.route": "/pay"}, ResourceAttributes: map[string]string{"service.name": "checkout"}, ScopeName: "dropaudit.fixture"},
+	}
+	born := []capture.LogRecord{
+		{Body: "rewritten", TimeUnixNano: "11", Identity: "health-rewritten", Attributes: map[string]string{"http.route": "/rewritten"}, ResourceAttributes: map[string]string{"service.name": "checkout"}, ScopeName: "dropaudit.fixture"},
+		{Body: "rewritten", TimeUnixNano: "12", Identity: "cart-rewritten", Attributes: map[string]string{"http.route": "/rewritten"}, ResourceAttributes: map[string]string{"service.name": "checkout"}, ScopeName: "dropaudit.fixture"},
+		{Body: "rewritten", TimeUnixNano: "13", Identity: "pay-rewritten", Attributes: map[string]string{"http.route": "/rewritten"}, ResourceAttributes: map[string]string{"service.name": "checkout"}, ScopeName: "dropaudit.fixture"},
+	}
+	pairs, ambiguous := pairRewritten(gone, born)
+	if ambiguous {
+		t.Fatal("remaining fields should pair rewritten logs whose body, time, and route changed")
+	}
+	if pairs[0] != 0 || pairs[1] != 1 || pairs[2] != 2 {
+		t.Fatalf("pairs = %v", pairs)
+	}
+}
+
+func TestPairRewrittenUsesKeptRouteWhenBodyTimeAndResourceChange(t *testing.T) {
+	gone := []capture.LogRecord{
+		{Body: "health check", TimeUnixNano: "1", Identity: "health", Attributes: map[string]string{"http.route": "/health"}, ResourceAttributes: map[string]string{"service.name": "checkout"}, ScopeName: "dropaudit.fixture"},
+		{Body: "cart ok", TimeUnixNano: "2", Identity: "cart", Attributes: map[string]string{"http.route": "/cart"}, ResourceAttributes: map[string]string{"service.name": "checkout"}, ScopeName: "dropaudit.fixture"},
+		{Body: "payment failed", TimeUnixNano: "3", Identity: "pay", Attributes: map[string]string{"http.route": "/pay"}, ResourceAttributes: map[string]string{"service.name": "checkout"}, ScopeName: "dropaudit.fixture"},
+	}
+	born := []capture.LogRecord{
+		{Body: "rewritten", TimeUnixNano: "11", Identity: "health-rewritten", Attributes: map[string]string{"http.route": "/health"}, ResourceAttributes: map[string]string{"service.name": "rewritten"}, ScopeName: "dropaudit.fixture"},
+		{Body: "rewritten", TimeUnixNano: "12", Identity: "cart-rewritten", Attributes: map[string]string{"http.route": "/cart"}, ResourceAttributes: map[string]string{"service.name": "rewritten"}, ScopeName: "dropaudit.fixture"},
+		{Body: "rewritten", TimeUnixNano: "13", Identity: "pay-rewritten", Attributes: map[string]string{"http.route": "/pay"}, ResourceAttributes: map[string]string{"service.name": "rewritten"}, ScopeName: "dropaudit.fixture"},
+	}
+	pairs, ambiguous := pairRewritten(gone, born)
+	if ambiguous {
+		t.Fatal("kept route should pair rewritten logs whose body, time, and resource changed")
+	}
+	for i, record := range gone {
+		bi, ok := pairs[i]
+		if !ok {
+			t.Fatalf("record %d was not paired: %v", i, pairs)
+		}
+		if born[bi].Attributes["http.route"] != record.Attributes["http.route"] {
+			t.Fatalf("record %d paired to %+v", i, born[bi])
+		}
+	}
+}
+
+func TestPairRewrittenKeepsIdenticalRewrittenLogsAsAGroup(t *testing.T) {
+	gone := []capture.LogRecord{
+		{Body: "health check", TimeUnixNano: "1", Identity: "health", Attributes: map[string]string{"http.route": "/health"}, ResourceAttributes: map[string]string{"service.name": "checkout"}, ScopeName: "dropaudit.fixture"},
+		{Body: "cart ok", TimeUnixNano: "2", Identity: "cart", Attributes: map[string]string{"http.route": "/cart"}, ResourceAttributes: map[string]string{"service.name": "checkout"}, ScopeName: "dropaudit.fixture"},
+		{Body: "payment failed", TimeUnixNano: "3", Identity: "pay", Attributes: map[string]string{"http.route": "/pay"}, ResourceAttributes: map[string]string{"service.name": "checkout"}, ScopeName: "dropaudit.fixture"},
+	}
+	born := []capture.LogRecord{
+		{Body: "rewritten", TimeUnixNano: "9", Identity: "same", Attributes: map[string]string{"http.route": "/rewritten"}, ResourceAttributes: map[string]string{"service.name": "checkout"}, ScopeName: "dropaudit.fixture"},
+		{Body: "rewritten", TimeUnixNano: "9", Identity: "same", Attributes: map[string]string{"http.route": "/rewritten"}, ResourceAttributes: map[string]string{"service.name": "checkout"}, ScopeName: "dropaudit.fixture"},
+		{Body: "rewritten", TimeUnixNano: "9", Identity: "same", Attributes: map[string]string{"http.route": "/rewritten"}, ResourceAttributes: map[string]string{"service.name": "checkout"}, ScopeName: "dropaudit.fixture"},
+	}
+	pairs, ambiguous := pairRewritten(gone, born)
+	if ambiguous {
+		t.Fatal("identical rewritten records should stay a group")
+	}
+	if len(pairs) != 3 {
+		t.Fatalf("pairs = %v", pairs)
+	}
+}
+
 func TestPairRewrittenUsesFieldsTheCaptureStillCarriesWhenSpanIDChanges(t *testing.T) {
 	gone := []capture.LogRecord{
 		{Body: "health check", TimeUnixNano: "1", SpanID: "1111111111111111", TraceID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", Identity: "health-a", Attributes: map[string]string{"http.route": "/health"}},
@@ -205,6 +271,36 @@ func TestFollowLogFatesNamesAFilterAfterASpanIDRewrite(t *testing.T) {
 	}
 	if fates[1].Current.SpanID != "bbbbbbbbbbbbbbbb" && fates[1].Current.SpanID != "cccccccccccccccc" {
 		t.Fatalf("rewritten health span = %q", fates[1].Current.SpanID)
+	}
+}
+
+func TestFollowLogFatesNamesAFilterAfterABodyTimeAndRouteRewrite(t *testing.T) {
+	records := []capture.LogRecord{
+		{Body: "health check", TimeUnixNano: "1", Identity: "health", Attributes: map[string]string{"http.route": "/health"}, ResourceAttributes: map[string]string{"service.name": "checkout"}, ScopeName: "dropaudit.fixture"},
+		{Body: "cart ok", TimeUnixNano: "2", Identity: "cart", Attributes: map[string]string{"http.route": "/cart"}, ResourceAttributes: map[string]string{"service.name": "checkout"}, ScopeName: "dropaudit.fixture"},
+		{Body: "payment failed", TimeUnixNano: "3", Identity: "pay", Attributes: map[string]string{"http.route": "/pay"}, ResourceAttributes: map[string]string{"service.name": "checkout"}, ScopeName: "dropaudit.fixture"},
+	}
+	prefixes := [][]capture.LogRecord{
+		records,
+		{
+			{Body: "rewritten", TimeUnixNano: "11", Identity: "health-rewritten", Attributes: map[string]string{"http.route": "/rewritten"}, ResourceAttributes: map[string]string{"service.name": "checkout"}, ScopeName: "dropaudit.fixture"},
+			{Body: "rewritten", TimeUnixNano: "12", Identity: "cart-rewritten", Attributes: map[string]string{"http.route": "/rewritten"}, ResourceAttributes: map[string]string{"service.name": "checkout"}, ScopeName: "dropaudit.fixture"},
+			{Body: "rewritten", TimeUnixNano: "13", Identity: "pay-rewritten", Attributes: map[string]string{"http.route": "/rewritten"}, ResourceAttributes: map[string]string{"service.name": "checkout"}, ScopeName: "dropaudit.fixture"},
+		},
+		{
+			{Body: "rewritten", TimeUnixNano: "11", Identity: "health-rewritten", Attributes: map[string]string{"http.route": "/rewritten"}, ResourceAttributes: map[string]string{"service.name": "checkout"}, ScopeName: "dropaudit.fixture"},
+			{Body: "rewritten", TimeUnixNano: "13", Identity: "pay-rewritten", Attributes: map[string]string{"http.route": "/rewritten"}, ResourceAttributes: map[string]string{"service.name": "checkout"}, ScopeName: "dropaudit.fixture"},
+		},
+	}
+	fates := followLogFates(records, prefixes, []string{"transform/all", "filter/cart"})
+	if fates[1].DropProcessor != "filter/cart" {
+		t.Fatalf("cart drop processor = %q", fates[1].DropProcessor)
+	}
+	if fates[0].DropProcessor != "" || fates[2].DropProcessor != "" {
+		t.Fatalf("kept fates = %+v %+v", fates[0], fates[2])
+	}
+	if fates[0].Current.TimeUnixNano != "11" || fates[2].Current.TimeUnixNano != "13" {
+		t.Fatalf("rewritten kept fields = %+v %+v", fates[0].Current, fates[2].Current)
 	}
 }
 

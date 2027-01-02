@@ -134,8 +134,10 @@ func recordWithIdentity(records []capture.LogRecord, identity string, n int) cap
 // When a processor rewrites body and time, pairing uses fields the capture
 // still carries when those can be told apart. When a processor rewrites a
 // span id, pairing uses fields the capture still carries when those can be
-// told apart. Identical leftovers can stay a group. The command does not
-// invent a log identity.
+// told apart. When a processor rewrites body, time, and attributes, pairing
+// uses remaining fields those records still carry when those can be told
+// apart. Identical leftovers can stay a group. The command does not invent
+// a log identity.
 func pairRewritten(gone, born []capture.LogRecord) (map[int]int, bool) {
 	pairs := map[int]int{}
 	if len(gone) == 0 || len(born) == 0 {
@@ -149,9 +151,12 @@ func pairRewritten(gone, born []capture.LogRecord) (map[int]int, bool) {
 	pairUniquePartial(gone, born, usedGone, usedBorn, pairs, logBodyPairKey)
 	pairUniquePartial(gone, born, usedGone, usedBorn, pairs, logKeptPairKey)
 	pairUniquePartial(gone, born, usedGone, usedBorn, pairs, logRemainingPairKey)
+	pairUniquePartial(gone, born, usedGone, usedBorn, pairs, logAttributesPairKey)
+	pairUniquePartial(gone, born, usedGone, usedBorn, pairs, logResourcePairKey)
 	pairRemainingLogGroups(gone, born, usedGone, usedBorn, pairs)
 	pairRemainingKeptGroups(gone, born, usedGone, usedBorn, pairs)
 	pairRemainingRemainingGroups(gone, born, usedGone, usedBorn, pairs)
+	pairRemainingCoarseGroups(gone, born, usedGone, usedBorn, pairs)
 
 	remainGone := unusedLogIndexes(usedGone)
 	remainBorn := unusedLogIndexes(usedBorn)
@@ -163,6 +168,12 @@ func pairRewritten(gone, born []capture.LogRecord) (map[int]int, bool) {
 		return pairs, false
 	}
 	if len(remainGone) == len(remainBorn) && sameLogIdentity(recordsAt(gone, remainGone)) && sameLogIdentity(recordsAt(born, remainBorn)) {
+		for i, gi := range remainGone {
+			pairs[gi] = remainBorn[i]
+		}
+		return pairs, false
+	}
+	if len(remainGone) == len(remainBorn) && len(remainBorn) > 0 && sameLogIdentity(recordsAt(born, remainBorn)) {
 		for i, gi := range remainGone {
 			pairs[gi] = remainBorn[i]
 		}
@@ -242,6 +253,36 @@ func logRemainingPairKey(record capture.LogRecord) string {
 	}, "\x00")
 }
 
+func logAttributesPairKey(record capture.LogRecord) string {
+	return canonicalAttrs(record.Attributes)
+}
+
+func logResourcePairKey(record capture.LogRecord) string {
+	return canonicalAttrs(record.ResourceAttributes)
+}
+
+// logCoarseKeptPairKey is the fields a body, time, and attribute rewrite can
+// leave in place. Empty kept fields are not a pairing key. The command does
+// not invent a log identity.
+func logCoarseKeptPairKey(record capture.LogRecord) string {
+	resource := canonicalAttrs(record.ResourceAttributes)
+	if record.SpanID == "" && record.TraceID == "" && record.ObservedTimeUnixNano == "" && record.SeverityNumber == "" && record.SeverityText == "" && record.Flags == "" && record.EventName == "" && record.ScopeName == "" && record.ScopeVersion == "" && resource == "" {
+		return ""
+	}
+	return strings.Join([]string{
+		record.SpanID,
+		record.TraceID,
+		record.ObservedTimeUnixNano,
+		record.SeverityNumber,
+		record.SeverityText,
+		record.Flags,
+		record.EventName,
+		record.ScopeName,
+		record.ScopeVersion,
+		resource,
+	}, "\x00")
+}
+
 func logRewriteGroupKey(record capture.LogRecord) string {
 	return record.Body + "\x00" + record.TimeUnixNano + "\x00" + record.SpanID + "\x00" + record.TraceID
 }
@@ -290,6 +331,10 @@ func pairRemainingKeptGroups(gone, born []capture.LogRecord, usedGone, usedBorn 
 
 func pairRemainingRemainingGroups(gone, born []capture.LogRecord, usedGone, usedBorn []bool, pairs map[int]int) {
 	pairRemainingGroupsByKey(gone, born, usedGone, usedBorn, pairs, logRemainingPairKey)
+}
+
+func pairRemainingCoarseGroups(gone, born []capture.LogRecord, usedGone, usedBorn []bool, pairs map[int]int) {
+	pairRemainingGroupsByKey(gone, born, usedGone, usedBorn, pairs, logCoarseKeptPairKey)
 }
 
 func pairRemainingGroupsByKey(gone, born []capture.LogRecord, usedGone, usedBorn []bool, pairs map[int]int, key func(capture.LogRecord) string) {

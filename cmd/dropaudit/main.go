@@ -175,6 +175,9 @@ func runDemo(args []string) error {
 		{"Span id rewrite of logs with distinct span ids is reported from the export", "logs-distinct-span-id-rewrite", ""},
 		{"Span id rewrite then a cart filter names the filter", "logs-distinct-span-id-rewrite-filter", ""},
 		{"Destination span id rewrite is reported from that export", "logs-route-dest-span-rewrite", ""},
+		{"Body, time, and route rewrite is reported from the export", "logs-body-time-route-rewrite", ""},
+		{"Body, time, and route rewrite then a cart filter names the filter", "logs-body-time-route-rewrite-filter", ""},
+		{"Destination body, time, and route rewrite is reported from that export", "logs-route-dest-body-time-route-rewrite", ""},
 	}
 	for _, c := range cases {
 		fmt.Printf("== %s ==\n", c.title)
